@@ -24,6 +24,12 @@ data class EditParams(
     val tint: Float = 0f,
     val saturation: Float = 0f,
     val vibrance: Float = 0f,
+    // Parametric tone curve (v0.5): one slider per tonal region,
+    // applied after contrast. All -100..+100, 0 is neutral.
+    val curveHighlights: Float = 0f,
+    val curveLights: Float = 0f,
+    val curveDarks: Float = 0f,
+    val curveShadows: Float = 0f,
     val cropLeft: Float = 0f,
     val cropTop: Float = 0f,
     val cropRight: Float = 1f,
@@ -37,7 +43,15 @@ data class EditParams(
         return exposure == 0f && contrast == 0f && highlights == 0f &&
             shadows == 0f && whites == 0f && blacks == 0f &&
             temperature == 0f && tint == 0f && saturation == 0f &&
-            vibrance == 0f
+            vibrance == 0f &&
+            curveHighlights == 0f && curveLights == 0f &&
+            curveDarks == 0f && curveShadows == 0f
+    }
+
+    /** True when all four parametric tone curve sliders are 0. */
+    fun hasNoCurveEdits(): Boolean {
+        return curveHighlights == 0f && curveLights == 0f &&
+            curveDarks == 0f && curveShadows == 0f
     }
 
     fun toJson(): String {
@@ -52,6 +66,10 @@ data class EditParams(
         o.put("tint", tint.toDouble())
         o.put("saturation", saturation.toDouble())
         o.put("vibrance", vibrance.toDouble())
+        o.put("curveHighlights", curveHighlights.toDouble())
+        o.put("curveLights", curveLights.toDouble())
+        o.put("curveDarks", curveDarks.toDouble())
+        o.put("curveShadows", curveShadows.toDouble())
         o.put("cropLeft", cropLeft.toDouble())
         o.put("cropTop", cropTop.toDouble())
         o.put("cropRight", cropRight.toDouble())
@@ -84,6 +102,16 @@ data class EditParams(
                     tint = o.optDouble("tint", 0.0).toFloat(),
                     saturation = o.optDouble("saturation", 0.0).toFloat(),
                     vibrance = o.optDouble("vibrance", 0.0).toFloat(),
+                    // Curve keys were added in v0.5; older saved
+                    // JSON has none of them, so default to 0.
+                    curveHighlights = o.optDouble("curveHighlights", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
+                    curveLights = o.optDouble("curveLights", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
+                    curveDarks = o.optDouble("curveDarks", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
+                    curveShadows = o.optDouble("curveShadows", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
                     cropLeft = if (cr - cl >= 0.01f) cl else 0f,
                     cropTop = if (cb - ct >= 0.01f) ct else 0f,
                     cropRight = if (cr - cl >= 0.01f) cr else 1f,
