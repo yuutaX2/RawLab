@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,6 +37,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
@@ -67,20 +69,84 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val PREFS_NAME = "rawlab_edits"
+private const val EXPORT_PREFS_NAME = "rawlab_export"
 private const val WORK_MAX_DIM = 2048
 
 private data class LoadedImage(
     val base: Bitmap,
     val previewMode: Boolean,
-    val infoText: String
+    val infoText: String,
+    // Original file bytes, kept so export can re-develop /
+    // re-decode at full resolution and copy EXIF from the source.
+    val bytes: ByteArray,
+    // Parsed DNG info when the source is a DNG, else null.
+    val dngInfo: DngInfo?,
+    // EXIF orientation of a regular (non-DNG) source file;
+    // ORIENTATION_NORMAL when there is none.
+    val exifOrientation: Int,
+    // Full-resolution source size AFTER orientation is applied.
+    // For a preview-mode DNG this is the embedded preview's size,
+    // which is the export ceiling for that file.
+    val fullWidth: Int,
+    val fullHeight: Int,
+    val fileName: String
+) {
+    // ByteArray in a data class gets reference equality from the
+    // generated equals; LoadedImage instances are never compared,
+    // so the explicit identity equals/hashCode below only exist to
+    // make that intent clear and silence the array-in-data-class
+    // warning pattern used elsewhere in this project.
+    override fun equals(other: Any?): Boolean = this === other
+
+    override fun hashCode(): Int = System.identityHashCode(this)
+}
+
+/** Export dialog settings, persisted between sessions. */
+private data class ExportSettings(
+    val jpeg: Boolean = true,
+    val jpegQuality: Int = 95,
+    // Long-edge cap in pixels; 0 means "original size".
+    val maxLongEdge: Int = 0,
+    // 0 = none, 1 = weak, 2 = standard, 3 = strong.
+    val sharpen: Int = 0
 )
+
+private fun loadExportSettings(context: Context): ExportSettings {
+    val prefs = context.getSharedPreferences(EXPORT_PREFS_NAME, Context.MODE_PRIVATE)
+    return ExportSettings(
+        jpeg = prefs.getString("format", "jpeg") != "png",
+        jpegQuality = prefs.getInt("quality", 95).coerceIn(10, 100),
+        maxLongEdge = prefs.getInt("maxEdge", 0),
+        sharpen = prefs.getInt("sharpen", 0).coerceIn(0, 3)
+    )
+}
+
+private fun storeExportSettings(context: Context, settings: ExportSettings) {
+    val prefs = context.getSharedPreferences(EXPORT_PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit()
+        .putString("format", if (settings.jpeg) "jpeg" else "png")
+        .putInt("quality", settings.jpegQuality)
+        .putInt("maxEdge", settings.maxLongEdge)
+        .putInt("sharpen", settings.sharpen)
+        .apply()
+}
+
+/** Monotonically increasing export counter, for file names. */
+private fun nextExportSeq(context: Context): Int {
+    val prefs = context.getSharedPreferences(EXPORT_PREFS_NAME, Context.MODE_PRIVATE)
+    val next = prefs.getInt("export_seq", 0) + 1
+    prefs.edit().putInt("export_seq", next).apply()
+    return next
+}
 
 /** Normalized crop rectangle (0..1) in post-rotation image space. */
 private data class CropRect(
@@ -229,12 +295,38 @@ private fun storeParams(context: Context, uriString: String, params: EditParams)
     prefs.edit().putString(prefsKey(uriString), params.toJson()).apply()
 }
 
+private fun queryDisplayName(context: Context, uri: Uri): String {
+    var name = "photo"
+    try {
+        context.contentResolver.query(
+            uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val value = cursor.getString(idx)
+                    if (!value.isNullOrEmpty()) name = value
+                }
+            }
+        }
+    } catch (e: Exception) {
+        // Best-effort only; export falls back to the "photo" base name.
+    }
+    return name
+}
+
+/** Width/height after an orientation value has been applied. */
+private fun orientedSize(width: Int, height: Int, orientation: Int): Pair<Int, Int> {
+    return if (orientation in 5..8) Pair(height, width) else Pair(width, height)
+}
+
 private fun loadImage(context: Context, uri: Uri): LoadedImage? {
     val bytes = try {
         context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
     } catch (e: Exception) {
         null
     } ?: return null
+    val fileName = queryDisplayName(context, uri)
 
     if (DngParser.isTiff(bytes)) {
         val info = DngParser.parse(bytes)
@@ -261,10 +353,17 @@ private fun loadImage(context: Context, uri: Uri): LoadedImage? {
                 if (developed != null) {
                     // developUncompressed returns sensor-orientation
                     // pixels; apply the DNG Orientation tag once.
+                    val fullSize = orientedSize(info.width, info.height, info.orientation)
                     return LoadedImage(
-                        DngParser.applyOrientation(developed, info.orientation),
-                        false,
-                        infoText
+                        base = DngParser.applyOrientation(developed, info.orientation),
+                        previewMode = false,
+                        infoText = infoText,
+                        bytes = bytes,
+                        dngInfo = info,
+                        exifOrientation = ExifInterface.ORIENTATION_NORMAL,
+                        fullWidth = fullSize.first,
+                        fullHeight = fullSize.second,
+                        fileName = fileName
                     )
                 }
             }
@@ -276,11 +375,22 @@ private fun loadImage(context: Context, uri: Uri): LoadedImage? {
                     // the embedded preview is stored in the same sensor
                     // orientation as the RAW data, so the DNG
                     // Orientation tag is applied here exactly once.
+                    // The preview's own size is the export ceiling for
+                    // this file, so remember it before downscaling.
+                    val fullSize = orientedSize(
+                        preview.width, preview.height, info.orientation
+                    )
                     val scaled = ImageProcessor.downscaleTo(preview, WORK_MAX_DIM)
                     return LoadedImage(
-                        DngParser.applyOrientation(scaled, info.orientation),
-                        true,
-                        infoText
+                        base = DngParser.applyOrientation(scaled, info.orientation),
+                        previewMode = true,
+                        infoText = infoText,
+                        bytes = bytes,
+                        dngInfo = info,
+                        exifOrientation = ExifInterface.ORIENTATION_NORMAL,
+                        fullWidth = fullSize.first,
+                        fullHeight = fullSize.second,
+                        fileName = fileName
                     )
                 }
             }
@@ -300,15 +410,201 @@ private fun loadImage(context: Context, uri: Uri): LoadedImage? {
     } catch (e: Exception) {
         ExifInterface.ORIENTATION_NORMAL
     }
+    val fullSize = orientedSize(decoded.width, decoded.height, exifOrientation)
     val scaled = ImageProcessor.downscaleTo(decoded, WORK_MAX_DIM)
-    return LoadedImage(DngParser.applyOrientation(scaled, exifOrientation), false, infoText)
+    return LoadedImage(
+        base = DngParser.applyOrientation(scaled, exifOrientation),
+        previewMode = false,
+        infoText = infoText,
+        bytes = bytes,
+        dngInfo = null,
+        exifOrientation = exifOrientation,
+        fullWidth = fullSize.first,
+        fullHeight = fullSize.second,
+        fileName = fileName
+    )
 }
 
-private fun exportJpeg(context: Context, bitmap: Bitmap): Boolean {
-    val name = "RawLab_" + System.currentTimeMillis() + ".jpg"
+private class BuiltExport(val bitmap: Bitmap, val fellBack: Boolean)
+
+/**
+ * Expected output pixel count for the current source, edit params
+ * and export settings, without building the image. Mirrors the
+ * order ImageProcessor.apply uses: orientation is already baked
+ * into fullWidth/fullHeight, then the manual rotation, then the
+ * crop, then the export long-edge cap. Used for the file-size
+ * estimate in the export dialog.
+ */
+private fun estimateOutputPixels(
+    loaded: LoadedImage,
+    params: EditParams,
+    settings: ExportSettings
+): Long {
+    var w = loaded.fullWidth
+    var h = loaded.fullHeight
+    val rotation = ((params.rotation % 360) + 360) % 360
+    if (rotation == 90 || rotation == 270) {
+        val tmp = w
+        w = h
+        h = tmp
+    }
+    val cropW = (params.cropRight - params.cropLeft).coerceIn(0.01f, 1f)
+    val cropH = (params.cropBottom - params.cropTop).coerceIn(0.01f, 1f)
+    var outW = (w * cropW).roundToInt().coerceAtLeast(1)
+    var outH = (h * cropH).roundToInt().coerceAtLeast(1)
+    val longest = maxOf(outW, outH)
+    if (settings.maxLongEdge > 0 && longest > settings.maxLongEdge) {
+        val scale = settings.maxLongEdge.toDouble() / longest.toDouble()
+        outW = (outW * scale).roundToInt().coerceAtLeast(1)
+        outH = (outH * scale).roundToInt().coerceAtLeast(1)
+    }
+    return outW.toLong() * outH.toLong()
+}
+
+/**
+ * Builds the export bitmap at full resolution:
+ * - uncompressed DNG: re-developed at the original size with the
+ *   banded developer, then the Orientation tag is applied
+ * - preview-mode DNG: the embedded preview decoded at its own
+ *   size (its ceiling), Orientation applied
+ * - regular image: the original bytes decoded at full size, EXIF
+ *   orientation applied
+ * Then the edit params (rotation / crop / pixel edits), the
+ * long-edge cap and output sharpening are applied, in that order,
+ * so sharpening always works on the final size.
+ *
+ * Any failure - most importantly OutOfMemoryError on a huge
+ * source - falls back to the working-size image ([workingEdited]
+ * when available) with the same cap and sharpening, and reports
+ * fellBack = true so the UI can say so honestly.
+ */
+private fun buildExportBitmap(
+    loaded: LoadedImage,
+    params: EditParams,
+    settings: ExportSettings,
+    workingEdited: Bitmap?
+): BuiltExport {
+    try {
+        var full: Bitmap? = null
+        val info = loaded.dngInfo
+        if (info != null && info.isUncompressedRaw) {
+            val developed = DngParser.developFullResolution(loaded.bytes, info)
+            if (developed != null) {
+                full = DngParser.applyOrientation(developed, info.orientation)
+            }
+        }
+        if (full == null && info != null) {
+            val previewBytes = DngParser.extractLargestPreview(loaded.bytes, info)
+            if (previewBytes != null) {
+                val preview = BitmapFactory.decodeByteArray(
+                    previewBytes, 0, previewBytes.size
+                )
+                if (preview != null) {
+                    full = DngParser.applyOrientation(preview, info.orientation)
+                }
+            }
+        }
+        if (full == null) {
+            val decoded = BitmapFactory.decodeByteArray(loaded.bytes, 0, loaded.bytes.size)
+            if (decoded != null) {
+                full = DngParser.applyOrientation(decoded, loaded.exifOrientation)
+            }
+        }
+        val baseFull = full
+            ?: throw IllegalStateException("full-size source could not be decoded")
+        var out = ImageProcessor.apply(baseFull, params)
+        if (settings.maxLongEdge > 0) {
+            out = ImageProcessor.downscaleTo(out, settings.maxLongEdge)
+        }
+        if (settings.sharpen > 0) {
+            out = ImageProcessor.applyOutputSharpening(out, settings.sharpen)
+        }
+        return BuiltExport(out, false)
+    } catch (e: OutOfMemoryError) {
+        // Fall through to the working-size fallback below.
+    } catch (e: Exception) {
+        // Same fallback: a failed full-size build must not lose the
+        // export entirely when a good working-size image exists.
+    }
+    var fallback = workingEdited ?: ImageProcessor.apply(loaded.base, params)
+    if (settings.maxLongEdge > 0) {
+        fallback = ImageProcessor.downscaleTo(fallback, settings.maxLongEdge)
+    }
+    if (settings.sharpen > 0) {
+        fallback = ImageProcessor.applyOutputSharpening(fallback, settings.sharpen)
+    }
+    return BuiltExport(fallback, true)
+}
+
+/**
+ * Best-effort EXIF copy from the source file to an exported JPEG,
+ * through the MediaStore file descriptor opened "rw". Tag names
+ * are given as literals so this does not depend on which
+ * ExifInterface constants a given Android version exposes.
+ * Orientation is rewritten to normal (the rotation is already
+ * baked into the pixels) and the pixel dimensions are set to the
+ * exported size. Any failure is swallowed on purpose: the image
+ * file itself is already written at this point, so a missing EXIF
+ * block must not turn a successful export into a failure.
+ */
+private fun copyExifToExport(
+    context: Context,
+    target: Uri,
+    sourceBytes: ByteArray,
+    outWidth: Int,
+    outHeight: Int
+) {
+    try {
+        val source = ExifInterface(ByteArrayInputStream(sourceBytes))
+        val tags = arrayOf(
+            "DateTime", "DateTimeOriginal", "DateTimeDigitized",
+            "Make", "Model",
+            "FNumber", "ExposureTime", "ISOSpeedRatings",
+            "FocalLength", "FocalLengthIn35mmFilm",
+            "ExposureProgram", "MeteringMode", "Flash", "WhiteBalance"
+        )
+        val pfd = context.contentResolver.openFileDescriptor(target, "rw") ?: return
+        pfd.use {
+            val dest = ExifInterface(it.fileDescriptor)
+            for (tag in tags) {
+                val value = source.getAttribute(tag)
+                if (value != null) dest.setAttribute(tag, value)
+            }
+            dest.setAttribute("Orientation", "1")
+            dest.setAttribute("PixelXDimension", outWidth.toString())
+            dest.setAttribute("PixelYDimension", outHeight.toString())
+            dest.saveAttributes()
+        }
+    } catch (e: Exception) {
+        // Best-effort only, see the comment above.
+    }
+}
+
+/**
+ * Writes [bitmap] to Pictures/RawLab via MediaStore, using the
+ * export settings for format and JPEG quality. The file name is
+ * the source file's base name plus "RawLab" and a running number;
+ * if the name still collides, MediaStore renames it automatically.
+ * For JPEG, EXIF is copied back from the source afterwards.
+ */
+private fun exportImage(
+    context: Context,
+    bitmap: Bitmap,
+    settings: ExportSettings,
+    loaded: LoadedImage
+): Boolean {
+    val baseName = loaded.fileName.substringBeforeLast('.', loaded.fileName)
+        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        .ifEmpty { "photo" }
+    val seq = nextExportSeq(context)
+    val extension = if (settings.jpeg) "jpg" else "png"
+    val name = baseName + "_RawLab_" + String.format("%03d", seq) + "." + extension
     val values = ContentValues()
     values.put(MediaStore.Images.Media.DISPLAY_NAME, name)
-    values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+    values.put(
+        MediaStore.Images.Media.MIME_TYPE,
+        if (settings.jpeg) "image/jpeg" else "image/png"
+    )
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/RawLab")
         values.put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -320,7 +616,15 @@ private fun exportJpeg(context: Context, bitmap: Bitmap): Boolean {
     try {
         val out = resolver.openOutputStream(uri)
         if (out != null) {
-            out.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+            out.use {
+                if (settings.jpeg) {
+                    bitmap.compress(
+                        Bitmap.CompressFormat.JPEG, settings.jpegQuality, it
+                    )
+                } else {
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+                }
+            }
             ok = true
         }
     } catch (e: Exception) {
@@ -331,8 +635,14 @@ private fun exportJpeg(context: Context, bitmap: Bitmap): Boolean {
         done.put(MediaStore.Images.Media.IS_PENDING, 0)
         resolver.update(uri, done, null, null)
     }
-    if (!ok) resolver.delete(uri, null, null)
-    return ok
+    if (!ok) {
+        resolver.delete(uri, null, null)
+        return false
+    }
+    if (settings.jpeg) {
+        copyExifToExport(context, uri, loaded.bytes, bitmap.width, bitmap.height)
+    }
+    return true
 }
 
 @Composable
@@ -357,6 +667,12 @@ private fun RawLabScreen() {
     val cropAspect = remember { mutableStateOf<Float?>(null) }
     var cropBase by remember { mutableStateOf<Bitmap?>(null) }
     var imageBoxSize by remember { mutableStateOf(IntSize.Zero) }
+    // Export dialog: settings are persisted, the dialog is shown
+    // first and the actual export runs only after "書き出す".
+    var exportSettings by remember { mutableStateOf(loadExportSettings(context)) }
+    var showExportDialog by remember { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
+    var estimatedSizeText by remember { mutableStateOf("―") }
 
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -437,6 +753,40 @@ private fun RawLabScreen() {
         histogram = withContext(Dispatchers.Default) { ImageProcessor.histogram(bmp) }
     }
 
+    // Estimated output file size for the export dialog: compress
+    // the working image at the chosen quality and scale the result
+    // by the ratio of expected output pixels to working pixels.
+    // JPEG only; PNG shows "―".
+    LaunchedEffect(showExportDialog, exportSettings, edited, loaded, params) {
+        if (!showExportDialog) return@LaunchedEffect
+        val ld = loaded ?: return@LaunchedEffect
+        val ed = edited ?: return@LaunchedEffect
+        if (!exportSettings.jpeg) {
+            estimatedSizeText = "―"
+            return@LaunchedEffect
+        }
+        estimatedSizeText = withContext(Dispatchers.IO) {
+            try {
+                val baos = ByteArrayOutputStream()
+                ed.compress(Bitmap.CompressFormat.JPEG, exportSettings.jpegQuality, baos)
+                val targetPixels = estimateOutputPixels(ld, params, exportSettings)
+                val workPixels = ed.width.toLong() * ed.height.toLong()
+                val estBytes = if (workPixels > 0) {
+                    baos.size().toDouble() * targetPixels.toDouble() / workPixels.toDouble()
+                } else {
+                    baos.size().toDouble()
+                }
+                if (estBytes >= 1024.0 * 1024.0) {
+                    String.format("約 %.1f MB（目安）", estBytes / (1024.0 * 1024.0))
+                } else {
+                    String.format("約 %.0f KB（目安）", estBytes / 1024.0)
+                }
+            } catch (e: Exception) {
+                "―"
+            }
+        }
+    }
+
     val displayed = if (showBefore) loaded?.base else edited
 
     Column(
@@ -452,7 +802,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.3", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.4", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.weight(1f))
             TextButton(
                 onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) },
@@ -467,20 +817,8 @@ private fun RawLabScreen() {
                 Text("リセット")
             }
             FilledTonalButton(
-                onClick = {
-                    val bmp = edited
-                    if (bmp != null) {
-                        scope.launch {
-                            val ok = withContext(Dispatchers.IO) { exportJpeg(context, bmp) }
-                            Toast.makeText(
-                                context,
-                                if (ok) "Pictures/RawLab に保存しました" else "保存に失敗しました",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                },
-                enabled = edited != null && !cropMode
+                onClick = { showExportDialog = true },
+                enabled = edited != null && !cropMode && !exporting
             ) {
                 Text("書き出し")
             }
@@ -935,6 +1273,235 @@ private fun RawLabScreen() {
             )
         }
         }
+
+        if (showExportDialog) {
+            val settingsNow = exportSettings
+            AlertDialog(
+                onDismissRequest = { showExportDialog = false },
+                title = { Text("書き出し設定") },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = "形式",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row {
+                            ExportChip("JPEG", settingsNow.jpeg) {
+                                val next = settingsNow.copy(jpeg = true)
+                                exportSettings = next
+                                storeExportSettings(context, next)
+                            }
+                            ExportChip("PNG", !settingsNow.jpeg) {
+                                val next = settingsNow.copy(jpeg = false)
+                                exportSettings = next
+                                storeExportSettings(context, next)
+                            }
+                        }
+                        if (settingsNow.jpeg) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            EditSlider(
+                                "JPEG品質",
+                                settingsNow.jpegQuality.toFloat(),
+                                10f, 100f, "%.0f"
+                            ) {
+                                val next = settingsNow.copy(
+                                    jpegQuality = it.roundToInt().coerceIn(10, 100)
+                                )
+                                exportSettings = next
+                                storeExportSettings(context, next)
+                            }
+                            Text(
+                                text = "推定ファイルサイズ: " + estimatedSizeText,
+                                fontSize = 11.sp,
+                                color = Color(0xFF9AA0A6)
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "推定ファイルサイズ: ―（PNGは可逆圧縮のため目安を出しません）",
+                                fontSize = 11.sp,
+                                color = Color(0xFF9AA0A6)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "解像度（長辺）",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            val edgeOptions: List<Pair<String, Int>> = listOf(
+                                "元サイズ" to 0,
+                                "3840" to 3840,
+                                "2048" to 2048,
+                                "1024" to 1024
+                            )
+                            for ((label, edge) in edgeOptions) {
+                                ExportChip(label, settingsNow.maxLongEdge == edge) {
+                                    val next = settingsNow.copy(maxLongEdge = edge)
+                                    exportSettings = next
+                                    storeExportSettings(context, next)
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "出力シャープニング",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row {
+                            val sharpOptions: List<Pair<String, Int>> = listOf(
+                                "なし" to 0,
+                                "弱" to 1,
+                                "標準" to 2,
+                                "強" to 3
+                            )
+                            for ((label, level) in sharpOptions) {
+                                ExportChip(label, settingsNow.sharpen == level) {
+                                    val next = settingsNow.copy(sharpen = level)
+                                    exportSettings = next
+                                    storeExportSettings(context, next)
+                                }
+                            }
+                        }
+                        val ld = loaded
+                        if (ld != null && ld.previewMode) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "この写真はプレビュー表示中のため、書き出しは" +
+                                    "プレビュー画像の実サイズ（" + ld.fullWidth +
+                                    " x " + ld.fullHeight + "）が上限です",
+                                fontSize = 11.sp,
+                                color = Color(0xFFFFD54F)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "色空間: sRGB（固定）",
+                            fontSize = 11.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                        Text(
+                            text = "保存先: Pictures/RawLab",
+                            fontSize = 11.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                    }
+                },
+                confirmButton = {
+                    FilledTonalButton(
+                        onClick = {
+                            val ld = loaded
+                            if (ld != null) {
+                                showExportDialog = false
+                                exporting = true
+                                status = "書き出し中..."
+                                val settingsSnapshot = exportSettings
+                                val paramsSnapshot = params
+                                val workingSnapshot = edited
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        try {
+                                            val built = buildExportBitmap(
+                                                ld, paramsSnapshot,
+                                                settingsSnapshot, workingSnapshot
+                                            )
+                                            val ok = exportImage(
+                                                context, built.bitmap,
+                                                settingsSnapshot, ld
+                                            )
+                                            Triple(
+                                                ok,
+                                                Pair(built.bitmap.width, built.bitmap.height),
+                                                built.fellBack
+                                            )
+                                        } catch (e: Exception) {
+                                            Triple(false, Pair(0, 0), false)
+                                        }
+                                    }
+                                    exporting = false
+                                    status = when {
+                                        !result.first -> "保存に失敗しました"
+                                        result.third ->
+                                            "フル解像度で処理できなかったため、" +
+                                                "縮小して書き出しました（" +
+                                                result.second.first + " x " +
+                                                result.second.second + "）"
+                                        else ->
+                                            "Pictures/RawLab に保存しました（" +
+                                                result.second.first + " x " +
+                                                result.second.second + "）"
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        if (result.first) {
+                                            "Pictures/RawLab に保存しました"
+                                        } else {
+                                            "保存に失敗しました"
+                                        },
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    ) {
+                        Text("書き出す")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showExportDialog = false }) {
+                        Text("キャンセル")
+                    }
+                }
+            )
+        }
+
+        if (exporting) {
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("書き出し中…") },
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(color = Color(0xFFD0D3D8))
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "フル解像度で処理しているため、" +
+                                "時間がかかる場合があります",
+                            fontSize = 13.sp
+                        )
+                    }
+                },
+                confirmButton = {}
+            )
+        }
+    }
+}
+
+/** Selectable chip used by the export settings dialog. */
+@Composable
+private fun ExportChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        color = if (selected) Color(0xFFD0D3D8) else Color(0xFF2A2C30),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .padding(end = 8.dp)
+            .clickable { onClick() }
+    ) {
+        Text(
+            text = label,
+            fontSize = 13.sp,
+            color = if (selected) Color(0xFF1A1B1D) else Color(0xFFE8EAED),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        )
     }
 }
 
