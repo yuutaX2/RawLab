@@ -28,7 +28,74 @@ import kotlin.math.sqrt
  *   are converted from camera RGB to sRGB with the interpolated
  *   matrix (see colorConversionMatrix) unless the caller opts out
  *   with useColorMatrix = false.
+ * - OpcodeList2 (tag 51009) GainMap entries are parsed (v0.7)
+ *   and, unless the caller opts out with useGainMap = false,
+ *   applied to the normalized RAW samples before demosaic. A
+ *   file whose gains are all exactly 1.0 (the Xperia sample)
+ *   develops bit-exactly as before.
  */
+/**
+ * One GainMap opcode from OpcodeList2 (tag 51009), parsed by
+ * DngParser (v0.7). A GainMap is a grid of per-channel gain
+ * multipliers over a rectangular area of the RAW image, used by
+ * camera makers for lens shading (vignetting) correction.
+ *
+ * This entry covers the sensor samples whose (row, col) fall on
+ * its (top, left) offset with its row / column pitch: in a Bayer
+ * file the four entries keyed (0,0) / (0,1) / (1,0) / (1,1)
+ * with pitch 2 are the four CFA channels. [gains] holds
+ * pointsV * pointsH * planes float32 values, row-major with the
+ * vertical index outermost and the plane index fastest.
+ */
+class GainMapEntry(
+    val top: Int,
+    val left: Int,
+    val bottom: Int,
+    val right: Int,
+    val plane: Int,
+    val planes: Int,
+    val rowPitch: Int,
+    val colPitch: Int,
+    val pointsV: Int,
+    val pointsH: Int,
+    val spacingV: Double,
+    val spacingH: Double,
+    val originV: Double,
+    val originH: Double,
+    val gains: FloatArray
+) {
+    /** True when every gain is exactly 1.0 (a no-op map). */
+    val isIdentity: Boolean
+        get() = gains.all { it == 1.0f }
+
+    /**
+     * Bilinear sample of the gain grid at normalized position
+     * ([vNorm], [uNorm]) - 0..1 across this entry's area - for
+     * plane [planeIndex]. Grid points sit at origin + k * spacing
+     * in the same normalized space; positions outside the grid
+     * clamp to its edge points.
+     */
+    fun sampleBilinear(vNorm: Double, uNorm: Double, planeIndex: Int): Double {
+        val fx = ((uNorm - originH) / spacingH)
+            .coerceIn(0.0, (pointsH - 1).toDouble())
+        val fy = ((vNorm - originV) / spacingV)
+            .coerceIn(0.0, (pointsV - 1).toDouble())
+        // fx / fy are >= 0 after the clamp, so toInt() floors.
+        val x0 = fx.toInt()
+        val y0 = fy.toInt()
+        val x1 = minOf(x0 + 1, pointsH - 1)
+        val y1 = minOf(y0 + 1, pointsV - 1)
+        val tx = fx - x0
+        val ty = fy - y0
+        val pl = planeIndex.coerceIn(0, planes - 1)
+        fun g(yy: Int, xx: Int): Double =
+            gains[(yy * pointsH + xx) * planes + pl].toDouble()
+        val topRow = g(y0, x0) * (1.0 - tx) + g(y0, x1) * tx
+        val botRow = g(y1, x0) * (1.0 - tx) + g(y1, x1) * tx
+        return topRow * (1.0 - ty) + botRow * ty
+    }
+}
+
 data class DngInfo(
     val make: String,
     val model: String,
@@ -57,10 +124,61 @@ data class DngInfo(
     val calibrationIlluminant1: Int = 0,
     val calibrationIlluminant2: Int = 0,
     // AsShotWhitePoint xy chromaticity (2 values), when present.
-    val asShotWhitePoint: DoubleArray? = null
+    val asShotWhitePoint: DoubleArray? = null,
+    // GainMap entries from OpcodeList2 (tag 51009), v0.7; null
+    // when the file carries none or the blob failed the sanity
+    // checks in parseGainMaps.
+    val gainMaps: List<GainMapEntry>? = null
 ) {
     val isUncompressedRaw: Boolean
         get() = compression == 1 && stripOffsets.isNotEmpty() && width > 0 && height > 0
+
+    /** True when the file carries at least one GainMap entry. */
+    val hasGainMap: Boolean
+        get() = !gainMaps.isNullOrEmpty()
+
+    /**
+     * True when applying the GainMaps cannot change any sample:
+     * either there are none, or every gain is exactly 1.0 (the
+     * Xperia 1 VII sample is like this - its maps are present
+     * but all identity).
+     */
+    val gainMapIsIdentity: Boolean
+        get() = gainMaps?.all { it.isIdentity } ?: true
+
+    /**
+     * The GainMap entry responsible for the sensor sample at
+     * ([row], [col]): the first entry whose (top, left) offset
+     * and row / column pitch the sample falls on. Null when no
+     * entry covers the sample (or there are no maps).
+     */
+    fun gainMapEntryFor(row: Int, col: Int): GainMapEntry? {
+        val maps = gainMaps ?: return null
+        for (e in maps) {
+            if ((row - e.top) % e.rowPitch == 0 &&
+                (col - e.left) % e.colPitch == 0
+            ) {
+                return e
+            }
+        }
+        return null
+    }
+
+    /**
+     * GainMap multiplier for the sensor sample at ([x], [y]):
+     * the covering entry sampled bilinearly at the sample's
+     * normalized position (pixel centers across the entry's
+     * area). 1.0 when no entry covers the sample.
+     */
+    fun gainMapGainAt(x: Int, y: Int): Double {
+        val e = gainMapEntryFor(y, x) ?: return 1.0
+        val wSpan = (e.right - e.left).toDouble()
+        val hSpan = (e.bottom - e.top).toDouble()
+        if (wSpan <= 0.0 || hSpan <= 0.0) return 1.0
+        val u = (x - e.left + 0.5) / wSpan
+        val v = (y - e.top + 0.5) / hSpan
+        return e.sampleBilinear(v, u, 0)
+    }
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -333,6 +451,14 @@ object DngParser {
                         val d = entryDoubles(reader, it)
                         if (d.size >= 2) d.copyOf(2) else null
                     }
+                    // Lens correction opcodes (v0.7): OpcodeList2
+                    // (tag 51009) lives in the RAW IFD in practice.
+                    // parseGainMaps returns null for anything
+                    // malformed, which simply means "no GainMap".
+                    val gainMaps = ent[51009]?.let {
+                        val byteCount = it.count * typeSize(it.type)
+                        parseGainMaps(bytes, it.dataPos, byteCount)
+                    }
                     bestRaw = DngInfo(
                         make = make,
                         model = model,
@@ -354,7 +480,8 @@ object DngParser {
                         colorMatrix2 = cm2,
                         calibrationIlluminant1 = ill1,
                         calibrationIlluminant2 = ill2,
-                        asShotWhitePoint = whitePoint
+                        asShotWhitePoint = whitePoint,
+                        gainMaps = gainMaps
                     )
                 }
             }
@@ -394,6 +521,152 @@ object DngParser {
         val len = info.previewLength.toInt()
         if (start < 0 || start + len > bytes.size) return null
         return bytes.copyOfRange(start, start + len)
+    }
+
+    // ---- GainMap (OpcodeList2) parsing, v0.7 ----
+    //
+    // The opcode list is ALWAYS big-endian, whatever byte order
+    // the TIFF itself uses, so these helpers assemble values
+    // straight from the byte array instead of going through
+    // TiffReader. Out-of-range reads return the -1 / NaN
+    // sentinels and the callers treat them as malformed data.
+
+    private fun beU32(bytes: ByteArray, offset: Int): Long {
+        if (offset < 0 || offset + 4 > bytes.size) return -1L
+        val b0 = bytes[offset].toLong() and 0xFF
+        val b1 = bytes[offset + 1].toLong() and 0xFF
+        val b2 = bytes[offset + 2].toLong() and 0xFF
+        val b3 = bytes[offset + 3].toLong() and 0xFF
+        return (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
+    }
+
+    private fun beF64(bytes: ByteArray, offset: Int): Double {
+        val hi = beU32(bytes, offset)
+        val lo = beU32(bytes, offset + 4)
+        if (hi < 0 || lo < 0) return Double.NaN
+        return Double.fromBits((hi shl 32) or lo)
+    }
+
+    private fun beF32(bytes: ByteArray, offset: Int): Float {
+        val v = beU32(bytes, offset)
+        if (v < 0) return Float.NaN
+        return Float.fromBits(v.toInt())
+    }
+
+    /**
+     * Parses an OpcodeList2 blob ([length] bytes at [dataPos] in
+     * [bytes]) and returns its GainMap entries, or null when the
+     * blob holds none or fails a sanity check. Malformed data
+     * must never break development, so every inconsistency -
+     * truncated entries, impossible grid sizes, non-finite or
+     * non-positive gains - falls back to "no GainMap" instead of
+     * throwing.
+     *
+     * Layout (DNG specification, all big-endian): a uint32
+     * opcode count, then per opcode an id, a version, flags and
+     * a parameter byte count, followed by the parameter block.
+     * GainMap (id 9) parameters are ten uint32 (Top, Left,
+     * Bottom, Right, Plane, Planes, RowPitch, ColPitch, PointsV,
+     * PointsH), four float64 (SpacingV, SpacingH, OriginV,
+     * OriginH), one reserved uint32, then PointsV x PointsH x
+     * Planes float32 gains. Other opcode ids are skipped.
+     */
+    private fun parseGainMaps(
+        bytes: ByteArray,
+        dataPos: Int,
+        length: Long
+    ): List<GainMapEntry>? {
+        if (dataPos < 0 || length < 4 || length > Int.MAX_VALUE) {
+            return null
+        }
+        if (dataPos.toLong() + length > bytes.size) return null
+        val end = dataPos + length.toInt()
+        val count = beU32(bytes, dataPos)
+        if (count < 1 || count > 64) return null
+        val out = ArrayList<GainMapEntry>()
+        var pos = dataPos + 4
+        var i = 0L
+        while (i < count) {
+            if (pos + 16 > end) return null
+            val id = beU32(bytes, pos)
+            val paramLen = beU32(bytes, pos + 12)
+            val pStart = pos + 16
+            if (paramLen < 0 || paramLen > Int.MAX_VALUE) return null
+            if (pStart + paramLen.toInt() > end) return null
+            if (id == 9L) {
+                val entry = parseGainMapEntry(
+                    bytes, pStart, paramLen.toInt()
+                ) ?: return null
+                out.add(entry)
+            }
+            pos = pStart + paramLen.toInt()
+            i++
+        }
+        return if (out.isEmpty()) null else out
+    }
+
+    /** Parses one GainMap parameter block; null when malformed. */
+    private fun parseGainMapEntry(
+        bytes: ByteArray,
+        start: Int,
+        paramLen: Int
+    ): GainMapEntry? {
+        // Fixed part: 10 uint32 + 4 float64 + 1 reserved uint32
+        // = 40 + 32 + 4 = 76 bytes, then the float32 gains.
+        if (paramLen < 76) return null
+        val top = beU32(bytes, start)
+        val left = beU32(bytes, start + 4)
+        val bottom = beU32(bytes, start + 8)
+        val right = beU32(bytes, start + 12)
+        val plane = beU32(bytes, start + 16)
+        val planes = beU32(bytes, start + 20)
+        val rowPitch = beU32(bytes, start + 24)
+        val colPitch = beU32(bytes, start + 28)
+        val pointsV = beU32(bytes, start + 32)
+        val pointsH = beU32(bytes, start + 36)
+        if (top < 0 || left < 0 || bottom <= top || right <= left) {
+            return null
+        }
+        if (plane < 0 || plane > 3 || planes < 1 || planes > 4) {
+            return null
+        }
+        if (rowPitch < 1 || rowPitch > 16) return null
+        if (colPitch < 1 || colPitch > 16) return null
+        if (pointsV < 1 || pointsV > 512) return null
+        if (pointsH < 1 || pointsH > 512) return null
+        val gainCount = pointsV * pointsH * planes
+        if (gainCount < 1 || gainCount > 1000000) return null
+        if (paramLen < 76 + gainCount * 4) return null
+        val spacingV = beF64(bytes, start + 40)
+        val spacingH = beF64(bytes, start + 48)
+        val originV = beF64(bytes, start + 56)
+        val originH = beF64(bytes, start + 64)
+        if (!spacingV.isFinite() || !spacingH.isFinite()) return null
+        if (spacingV <= 0.0 || spacingH <= 0.0) return null
+        if (!originV.isFinite() || !originH.isFinite()) return null
+        val gains = FloatArray(gainCount.toInt())
+        for (k in gains.indices) {
+            val g = beF32(bytes, start + 76 + k * 4)
+            if (!g.isFinite() || g <= 0f || g >= 10000f) return null
+            gains[k] = g
+        }
+        return GainMapEntry(
+            top = top.toInt(),
+            left = left.toInt(),
+            bottom = bottom.toInt(),
+            right = right.toInt(),
+            plane = plane.toInt(),
+            planes = planes.toInt(),
+            rowPitch = rowPitch.toInt(),
+            colPitch = colPitch.toInt(),
+            pointsV = pointsV.toInt(),
+            pointsH = pointsH.toInt(),
+            spacingV = spacingV,
+            spacingH = spacingH,
+            originV = originV,
+            originH = originH,
+            gains = gains
+        )
     }
 
     // ---- 3x3 matrix helpers (row-major DoubleArray(9)) ----
@@ -659,7 +932,8 @@ object DngParser {
         bytes: ByteArray,
         info: DngInfo,
         maxDim: Int = 2048,
-        useColorMatrix: Boolean = true
+        useColorMatrix: Boolean = true,
+        useGainMap: Boolean = true
     ): Bitmap? {
         if (!info.isUncompressedRaw) return null
         val bits = info.bitsPerSample
@@ -726,9 +1000,22 @@ object DngParser {
         if (white <= black) white = ((1 shl bits) - 1).toDouble()
         val range = white - black
 
+        // Lens correction (v0.7): GainMap multipliers sampled
+        // per sensor position, applied to the normalized RAW
+        // values before demosaic / binning. Skipped entirely -
+        // so the result stays bit-exact - when the setting is
+        // off, the file has no maps, or every gain is exactly
+        // 1.0 (the Xperia sample's maps are all identity).
+        val gainMapActive = useGainMap && info.hasGainMap &&
+            !info.gainMapIsIdentity
+        fun gainAt(x: Int, y: Int): Double {
+            return if (gainMapActive) info.gainMapGainAt(x, y) else 1.0
+        }
+
         fun normAt(gx: Int, gy: Int): Double {
             val v = sampleAt(gx * stride, gy * stride)
-            return ((v - black) / range).coerceIn(0.0, 1.0)
+            return ((v - black) / range).coerceIn(0.0, 1.0) *
+                gainAt(gx * stride, gy * stride)
         }
 
         fun avgChannel(gx: Int, gy: Int, channel: Int, diagonal: Boolean): Double {
@@ -811,7 +1098,8 @@ object DngParser {
             // so an even-sized block always contains R, G and B sites.
             fun normRaw(x: Int, y: Int): Double {
                 val v = sampleAt(x, y)
-                return ((v - black) / range).coerceIn(0.0, 1.0)
+                return ((v - black) / range).coerceIn(0.0, 1.0) *
+                    gainAt(x, y)
             }
             for (gy in 0 until gh) {
                 val y0 = gy * stride
@@ -915,7 +1203,8 @@ object DngParser {
         bytes: ByteArray,
         info: DngInfo,
         bandRows: Int = 512,
-        useColorMatrix: Boolean = true
+        useColorMatrix: Boolean = true,
+        useGainMap: Boolean = true
     ): Bitmap? {
         if (!info.isUncompressedRaw) return null
         val bits = info.bitsPerSample
@@ -972,9 +1261,19 @@ object DngParser {
         if (white <= black) white = ((1 shl bits) - 1).toDouble()
         val range = white - black
 
+        // GainMap lens correction (v0.7), same rule as the
+        // working-size developer: off / absent / all-identity
+        // maps leave every sample untouched.
+        val gainMapActive = useGainMap && info.hasGainMap &&
+            !info.gainMapIsIdentity
+        fun gainAt(x: Int, y: Int): Double {
+            return if (gainMapActive) info.gainMapGainAt(x, y) else 1.0
+        }
+
         fun normAt(x: Int, y: Int): Double {
             val v = sampleAt(x, y)
-            return ((v - black) / range).coerceIn(0.0, 1.0)
+            return ((v - black) / range).coerceIn(0.0, 1.0) *
+                gainAt(x, y)
         }
 
         // Average of the neighbours of (x, y) whose CFA channel is
