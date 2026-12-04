@@ -177,9 +177,27 @@ private enum class CropDrag { NONE, MOVE, TL, TR, BL, BR }
 /**
  * Slider categories shown in the bottom tool bar (v0.4.1).
  * "自動" and "切り抜き" in the bar are actions, not categories,
- * so they are not part of this enum. CURVE was added in v0.5.
+ * so they are not part of this enum. CURVE was added in v0.5,
+ * HSL and GRADING in v0.6.
  */
-private enum class EditCategory { LIGHT, COLOR, CURVE }
+private enum class EditCategory { LIGHT, COLOR, CURVE, HSL, GRADING }
+
+/**
+ * Display names of the 8 HSL mixer bands (v0.6), in the same
+ * order as the hslHue / hslSat / hslLum lists in EditParams and
+ * the band centers in ImageProcessor.
+ */
+private val HSL_BAND_NAMES = listOf(
+    "レッド", "オレンジ", "イエロー", "グリーン",
+    "アクア", "ブルー", "パープル", "マゼンタ"
+)
+
+/** Swatch colour of each HSL mixer band, matching its hue. */
+private val HSL_BAND_COLORS = listOf(
+    Color(0xFFE53935), Color(0xFFFB8C00), Color(0xFFFDD835),
+    Color(0xFF43A047), Color(0xFF00ACC1), Color(0xFF1E88E5),
+    Color(0xFF8E24AA), Color(0xFFD81B60)
+)
 
 /**
  * Moves one corner of [r] by (dnx, dny) in normalized coordinates,
@@ -716,6 +734,11 @@ private fun RawLabScreen() {
     // Bottom tool bar category (v0.4.1): only the selected
     // category's sliders are shown above the bar.
     var editCategory by remember { mutableStateOf(EditCategory.LIGHT) }
+    // HSL mixer (v0.6): which of the 8 bands the three sliders
+    // below the chip row edit, and which grading range
+    // (0 = shadows, 1 = midtones, 2 = highlights) is selected.
+    var hslBand by remember { mutableStateOf(0) }
+    var gradeRange by remember { mutableStateOf(0) }
     // Colour matrix conversion for DNG development (v0.5),
     // stored per photo; flipping it re-develops the base image.
     var useColorMatrix by remember { mutableStateOf(true) }
@@ -864,7 +887,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.5", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.6", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.weight(1f))
             TextButton(
                 onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) },
@@ -1457,6 +1480,118 @@ private fun RawLabScreen() {
                         params = params.copy(curveShadows = it)
                     }
                 }
+                EditCategory.HSL -> {
+                    // Band chips on top; the three sliders below
+                    // edit only the selected band. The chip row
+                    // (~36.dp) plus three 44.dp rows fit the fixed
+                    // 176.dp scroll viewport exactly.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(36.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        for (i in 0 until 8) {
+                            HslBandChip(
+                                name = HSL_BAND_NAMES[i],
+                                swatch = HSL_BAND_COLORS[i],
+                                selected = hslBand == i,
+                                onClick = { hslBand = i }
+                            )
+                        }
+                    }
+                    EditSlider(
+                        "色相", params.hslHue.getOrElse(hslBand) { 0f },
+                        -100f, 100f, "%.0f",
+                        onReset = { params = params.withHslHue(hslBand, 0f) }
+                    ) {
+                        params = params.withHslHue(hslBand, it)
+                    }
+                    EditSlider(
+                        "彩度", params.hslSat.getOrElse(hslBand) { 0f },
+                        -100f, 100f, "%.0f",
+                        onReset = { params = params.withHslSat(hslBand, 0f) }
+                    ) {
+                        params = params.withHslSat(hslBand, it)
+                    }
+                    EditSlider(
+                        "輝度", params.hslLum.getOrElse(hslBand) { 0f },
+                        -100f, 100f, "%.0f",
+                        onReset = { params = params.withHslLum(hslBand, 0f) }
+                    ) {
+                        params = params.withHslLum(hslBand, it)
+                    }
+                }
+                EditCategory.GRADING -> {
+                    // Range chips on top; the two sliders below
+                    // edit the selected range's hue / saturation.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(36.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ExportChip("シャドウ", gradeRange == 0) { gradeRange = 0 }
+                        ExportChip("中間調", gradeRange == 1) { gradeRange = 1 }
+                        ExportChip("ハイライト", gradeRange == 2) { gradeRange = 2 }
+                    }
+                    val gradeHueNow = when (gradeRange) {
+                        0 -> params.gradeShadowHue
+                        1 -> params.gradeMidHue
+                        else -> params.gradeHighHue
+                    }
+                    val gradeSatNow = when (gradeRange) {
+                        0 -> params.gradeShadowSat
+                        1 -> params.gradeMidSat
+                        else -> params.gradeHighSat
+                    }
+                    EditSlider(
+                        "色相", gradeHueNow, 0f, 360f, "%.0f",
+                        dotEnd = Color(
+                            android.graphics.Color.HSVToColor(
+                                floatArrayOf(gradeHueNow, 1f, 1f)
+                            )
+                        ),
+                        onReset = {
+                            params = when (gradeRange) {
+                                0 -> params.copy(gradeShadowHue = 0f)
+                                1 -> params.copy(gradeMidHue = 0f)
+                                else -> params.copy(gradeHighHue = 0f)
+                            }
+                        }
+                    ) { v ->
+                        params = when (gradeRange) {
+                            0 -> params.copy(gradeShadowHue = v)
+                            1 -> params.copy(gradeMidHue = v)
+                            else -> params.copy(gradeHighHue = v)
+                        }
+                    }
+                    EditSlider(
+                        "彩度", gradeSatNow, 0f, 100f, "%.0f",
+                        onReset = {
+                            params = when (gradeRange) {
+                                0 -> params.copy(gradeShadowSat = 0f)
+                                1 -> params.copy(gradeMidSat = 0f)
+                                else -> params.copy(gradeHighSat = 0f)
+                            }
+                        }
+                    ) { v ->
+                        params = when (gradeRange) {
+                            0 -> params.copy(gradeShadowSat = v)
+                            1 -> params.copy(gradeMidSat = v)
+                            else -> params.copy(gradeHighSat = v)
+                        }
+                    }
+                    Text(
+                        text = "選んだ範囲の明るさの画素へ、指定した色相の色を" +
+                            "彩度の量だけ寄せます（彩度0で無効）",
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        color = Color(0xFF9AA0A6),
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
+                }
             }
             }
             Column(modifier = Modifier.height(32.dp)) {
@@ -1606,6 +1741,71 @@ private fun RawLabScreen() {
                 drawPath(
                     path, color = tint,
                     style = Stroke(width = 1.8.dp.toPx())
+                )
+            }
+            CategoryBarItem(
+                label = "HSL",
+                selected = editCategory == EditCategory.HSL,
+                onClick = { editCategory = EditCategory.HSL }
+            ) { tint ->
+                // Hue wheel: six coloured arc segments around a
+                // small centre circle. The segments use real hue
+                // colours (this glyph is the one place the bar
+                // shows colour), the centre keeps the bar tint.
+                val strokeW = 3.2.dp.toPx()
+                val inset = strokeW / 2f + 1f
+                val arcSize = androidx.compose.ui.geometry.Size(
+                    size.width - inset * 2, size.height - inset * 2
+                )
+                for (seg in 0 until 6) {
+                    drawArc(
+                        color = Color.hsv(seg * 60f, 0.75f, 0.92f),
+                        startAngle = seg * 60f - 90f,
+                        sweepAngle = 60f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = strokeW)
+                    )
+                }
+                drawCircle(
+                    color = tint,
+                    radius = size.width * 0.10f,
+                    center = Offset(size.width / 2f, size.height / 2f)
+                )
+            }
+            CategoryBarItem(
+                label = "グレーディング",
+                selected = editCategory == EditCategory.GRADING,
+                onClick = { editCategory = EditCategory.GRADING }
+            ) { tint ->
+                // Grading wheel: a circle split into three
+                // sectors by lines from the centre.
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val rad = size.width * 0.40f
+                drawCircle(
+                    color = tint,
+                    radius = rad,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 1.8.dp.toPx())
+                )
+                for (i in 0 until 3) {
+                    val a = -PI / 2.0 + i * 2.0 * PI / 3.0
+                    drawLine(
+                        color = tint,
+                        start = Offset(cx, cy),
+                        end = Offset(
+                            cx + (cos(a) * rad).toFloat(),
+                            cy + (sin(a) * rad).toFloat()
+                        ),
+                        strokeWidth = 1.8.dp.toPx()
+                    )
+                }
+                drawCircle(
+                    color = tint,
+                    radius = size.width * 0.06f,
+                    center = Offset(cx, cy)
                 )
             }
             CategoryBarItem(
@@ -1856,6 +2056,49 @@ private fun RawLabScreen() {
                     }
                 },
                 confirmButton = {}
+            )
+        }
+    }
+}
+
+/**
+ * One band chip of the HSL mixer panel (v0.6): a colour swatch
+ * dot in the band's own hue plus its name. The selected chip
+ * uses the same neutral highlight as the rest of the app; only
+ * the dot carries colour.
+ */
+@Composable
+private fun HslBandChip(
+    name: String,
+    swatch: Color,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (selected) Color(0xFFD0D3D8) else Color(0xFF2A2C30),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .padding(end = 8.dp)
+            .clickable { onClick() }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(11.dp)
+                    .background(swatch, CircleShape)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = name,
+                fontSize = 12.sp,
+                color = if (selected) {
+                    Color(0xFF1A1B1D)
+                } else {
+                    Color(0xFFE8EAED)
+                }
             )
         }
     }
