@@ -24,6 +24,11 @@ import kotlin.math.roundToInt
  *    the inverse gamma. Working in linear space makes the
  *    white-balance gains and the exposure multiplier behave the way
  *    they do in a real RAW developer.
+ * 3. Display-referred colour tools (v0.6), applied on the gamma
+ *    values produced by step 2: the HSL colour mixer (per-hue-band
+ *    hue / saturation / luminance) and colour grading (a hue tint
+ *    per tonal range). Both are skipped entirely when neutral, so
+ *    the step-2 result is passed through bit-exact in that case.
  * When every pixel slider is neutral, apply() returns the geometry
  * result untouched, so a default EditParams is a bit-exact no-op.
  */
@@ -79,6 +84,33 @@ object ImageProcessor {
         // built once per apply() call; null when all four curve
         // sliders are neutral, which keeps the default path exact.
         val curveLut = if (p.hasNoCurveEdits()) null else buildToneCurveLut(p)
+        // HSL colour mixer (v0.6): per-band adjustments, already
+        // scaled to -1..+1. Bands whose stored list is short read
+        // as 0, matching EditParams' normalization.
+        val hslActive = !p.hasNoHslEdits()
+        val hslHueAdj = DoubleArray(8) { idx ->
+            p.hslHue.getOrElse(idx) { 0f } / 100.0
+        }
+        val hslSatAdj = DoubleArray(8) { idx ->
+            p.hslSat.getOrElse(idx) { 0f } / 100.0
+        }
+        val hslLumAdj = DoubleArray(8) { idx ->
+            p.hslLum.getOrElse(idx) { 0f } / 100.0
+        }
+        // Colour grading (v0.6): index 0 = shadows, 1 = midtones,
+        // 2 = highlights. A range with saturation 0 is skipped in
+        // the loop, so hasNoGradingEdits() only looks at those.
+        val gradingActive = !p.hasNoGradingEdits()
+        val gradeHue = doubleArrayOf(
+            p.gradeShadowHue.toDouble(),
+            p.gradeMidHue.toDouble(),
+            p.gradeHighHue.toDouble()
+        )
+        val gradeSat = doubleArrayOf(
+            p.gradeShadowSat.toDouble(),
+            p.gradeMidSat.toDouble(),
+            p.gradeHighSat.toDouble()
+        )
 
         for (i in pixels.indices) {
             val px = pixels[i]
@@ -145,12 +177,172 @@ object ImageProcessor {
             g = lum + (g - lum) * amount
             b = lum + (b - lum) * amount
 
-            pixels[i] = (a shl 24) or (encode(r) shl 16) or
-                (encode(g) shl 8) or encode(b)
+            if (!hslActive && !gradingActive) {
+                pixels[i] = (a shl 24) or (encode(r) shl 16) or
+                    (encode(g) shl 8) or encode(b)
+            } else {
+                // HSL mixer and colour grading (v0.6) work on the
+                // gamma-encoded values, i.e. exactly the bytes
+                // encode() would produce, as 0..1 doubles.
+                var gr = encode(r) / 255.0
+                var gg = encode(g) / 255.0
+                var gb = encode(b) / 255.0
+                // RGB -> HSL.
+                val cmax = maxOf(gr, gg, gb)
+                val cmin = minOf(gr, gg, gb)
+                val cdiff = cmax - cmin
+                var hh = 0.0
+                var ss = 0.0
+                var ll = (cmax + cmin) / 2.0
+                if (cdiff > 0.0) {
+                    ss = if (ll > 0.5) {
+                        cdiff / (2.0 - cmax - cmin)
+                    } else {
+                        cdiff / (cmax + cmin)
+                    }
+                    hh = when (cmax) {
+                        gr -> 60.0 * ((gg - gb) / cdiff +
+                            if (gg < gb) 6.0 else 0.0)
+                        gg -> 60.0 * ((gb - gr) / cdiff + 2.0)
+                        else -> 60.0 * ((gr - gg) / cdiff + 4.0)
+                    }
+                }
+                // HSL colour mixer: the pixel's hue falls between
+                // two band centers and the band weights split
+                // linearly between them (see hslBandWeights), so
+                // neighbouring bands blend smoothly. Achromatic
+                // pixels (ss == 0) are left alone entirely, as a
+                // mixer has no hue to act on there.
+                if (hslActive && ss > 0.0) {
+                    val weights = hslBandWeights(hh)
+                    var hueMix = 0.0
+                    var satMix = 0.0
+                    var lumMix = 0.0
+                    for (k in 0 until 8) {
+                        hueMix += weights[k] * hslHueAdj[k]
+                        satMix += weights[k] * hslSatAdj[k]
+                        lumMix += weights[k] * hslLumAdj[k]
+                    }
+                    // Hue slider +/-100 maps to a +/-30 degree
+                    // shift; saturation scales multiplicatively;
+                    // luminance shifts by up to +/-0.25.
+                    hh = (hh + hueMix * 30.0 + 360.0) % 360.0
+                    ss = (ss * (1.0 + satMix)).coerceIn(0.0, 1.0)
+                    ll = (ll + lumMix * 0.25).coerceIn(0.0, 1.0)
+                }
+                // Colour grading: each tonal range pulls the
+                // pixel's hue toward its target hue and raises
+                // saturation, weighted by a Gaussian over the
+                // lightness. Lightness itself is never touched,
+                // and achromatic pixels DO take on colour (that
+                // is the point of grading), starting from the
+                // range's hue.
+                if (gradingActive) {
+                    for (range in 0 until 3) {
+                        val rangeSat = gradeSat[range]
+                        if (rangeSat <= 0.0) continue
+                        val center = when (range) {
+                            0 -> 0.0
+                            1 -> 0.5
+                            else -> 1.0
+                        }
+                        val sigma = if (range == 1) 0.32 else 0.38
+                        val dist = (ll - center) / sigma
+                        val weight = exp(-0.5 * dist * dist)
+                        val strength = weight * rangeSat / 100.0
+                        if (strength <= 0.0) continue
+                        if (ss <= 0.0) {
+                            hh = gradeHue[range]
+                            ss = (strength * 0.6).coerceIn(0.0, 1.0)
+                        } else {
+                            var dh = gradeHue[range] - hh
+                            dh = (dh + 540.0) % 360.0 - 180.0
+                            hh = (hh + dh * strength * 0.75 + 360.0) % 360.0
+                            ss = (ss + (1.0 - ss) * strength * 0.85)
+                                .coerceIn(0.0, 1.0)
+                        }
+                    }
+                }
+                // HSL -> RGB.
+                if (ss <= 0.0) {
+                    gr = ll
+                    gg = ll
+                    gb = ll
+                } else {
+                    val q = if (ll < 0.5) {
+                        ll * (1.0 + ss)
+                    } else {
+                        ll + ss - ll * ss
+                    }
+                    val p2 = 2.0 * ll - q
+                    val hn = hh / 360.0
+                    gr = hueChannel(p2, q, hn + 1.0 / 3.0)
+                    gg = hueChannel(p2, q, hn)
+                    gb = hueChannel(p2, q, hn - 1.0 / 3.0)
+                }
+                pixels[i] = (a shl 24) or
+                    ((gr * 255.0).roundToInt().coerceIn(0, 255) shl 16) or
+                    ((gg * 255.0).roundToInt().coerceIn(0, 255) shl 8) or
+                    (gb * 255.0).roundToInt().coerceIn(0, 255)
+            }
         }
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
+    }
+
+    /**
+     * Center hues (degrees) of the 8 HSL mixer bands: red,
+     * orange, yellow, green, aqua, blue, purple, magenta. The
+     * order matches the hslHue / hslSat / hslLum lists in
+     * EditParams and the chips in the UI.
+     */
+    private val HSL_BAND_CENTERS = doubleArrayOf(
+        0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 285.0, 330.0
+    )
+
+    /**
+     * Triangular weights of the HSL mixer bands for [hue]
+     * (degrees). The hue always falls inside one segment between
+     * two neighbouring centers; the weight splits linearly
+     * between those two bands (1 at the center itself, 0 at the
+     * next center) and is 0 for every other band, so the bands
+     * overlap smoothly and the weights always sum to 1. The last
+     * segment wraps from magenta (330) back to red (360 = 0).
+     */
+    private fun hslBandWeights(hue: Double): DoubleArray {
+        val weights = DoubleArray(8)
+        val h = ((hue % 360.0) + 360.0) % 360.0
+        for (i in 0 until 8) {
+            val c0 = HSL_BAND_CENTERS[i]
+            val c1 = if (i < 7) HSL_BAND_CENTERS[i + 1] else 360.0
+            if (h >= c0 && h <= c1) {
+                val t = if (c1 > c0) (h - c0) / (c1 - c0) else 0.0
+                weights[i] = 1.0 - t
+                weights[(i + 1) % 8] = t
+                return weights
+            }
+        }
+        // Unreachable for a normalized hue; stay safe.
+        weights[0] = 1.0
+        return weights
+    }
+
+    /**
+     * One channel of the HSL -> RGB conversion: the standard
+     * piecewise ramp between the two intermediate values [p]
+     * and [q] at hue offset [tIn] (turns, wrapped to 0..1).
+     */
+    private fun hueChannel(p: Double, q: Double, tIn: Double): Double {
+        var t = tIn
+        if (t < 0.0) t += 1.0
+        if (t > 1.0) t -= 1.0
+        return when {
+            t < 1.0 / 6.0 -> p + (q - p) * 6.0 * t
+            t < 1.0 / 2.0 -> q
+            t < 2.0 / 3.0 -> p + (q - p) * (2.0 / 3.0 - t) * 6.0
+            else -> p
+        }
     }
 
     /**
