@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Size
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -44,6 +45,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -52,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,11 +62,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -81,6 +86,11 @@ import androidx.compose.ui.unit.sp
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -92,7 +102,12 @@ import kotlinx.coroutines.withContext
 
 private const val PREFS_NAME = "rawlab_edits"
 private const val EXPORT_PREFS_NAME = "rawlab_export"
+private const val LIBRARY_PREFS_NAME = "rawlab_library"
 private const val WORK_MAX_DIM = 2048
+/** Maximum number of entries in the recent-photos list (v0.8). */
+private const val RECENT_MAX = 30
+/** Maximum number of snapshots in the undo history (v0.8). */
+private const val HISTORY_MAX = 50
 
 private data class LoadedImage(
     val base: Bitmap,
@@ -181,6 +196,26 @@ private enum class CropDrag { NONE, MOVE, TL, TR, BL, BR }
  * HSL and GRADING in v0.6, DETAIL and LENS in v0.7.
  */
 private enum class EditCategory { LIGHT, COLOR, CURVE, HSL, GRADING, DETAIL, LENS }
+
+/**
+ * Edit-history gesture callbacks (v0.8). EditSlider reports
+ * the start and end of a committed gesture (a slider drag, or
+ * a double-tap reset) through these, so RawLabScreen can push
+ * exactly one history snapshot per committed change instead of
+ * one per intermediate drag value. They travel through a
+ * CompositionLocal so the ~23 EditSlider call sites in the
+ * edit panel need no extra arguments; sliders outside the
+ * provider's scope (the export dialog's quality slider) see
+ * the no-op default and never touch the history.
+ */
+private class EditGestureCallbacks(
+    val onStart: () -> Unit,
+    val onEnd: () -> Unit
+)
+
+private val LocalEditGesture = staticCompositionLocalOf {
+    EditGestureCallbacks({}, {})
+}
 
 /**
  * Display names of the 8 HSL mixer bands (v0.6), in the same
@@ -367,6 +402,185 @@ private fun loadStoredGainMap(context: Context, uriString: String): Boolean {
 private fun storeGainMap(context: Context, uriString: String, enabled: Boolean) {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     prefs.edit().putBoolean(prefsKey(uriString) + "_gm", enabled).apply()
+}
+
+/**
+ * One entry of the recent-photos library (v0.8): the content
+ * URI as a string, the display name captured when the photo was
+ * opened, and the open time in epoch millis. The URI permission
+ * is persisted when the photo is picked (the OpenDocument
+ * launcher takes it), so entries stay openable across restarts
+ * as long as the file and the grant survive.
+ */
+private data class RecentEntry(
+    val uri: String,
+    val name: String,
+    val openedAt: Long
+)
+
+/** Loads the recent-photos list, newest first. */
+private fun loadRecents(context: Context): List<RecentEntry> {
+    val prefs = context.getSharedPreferences(
+        LIBRARY_PREFS_NAME, Context.MODE_PRIVATE
+    )
+    val text = prefs.getString("recent_list", null) ?: return emptyList()
+    return try {
+        val arr = JSONArray(text)
+        val out = ArrayList<RecentEntry>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val uri = obj.optString("uri", "")
+            if (uri.isEmpty()) continue
+            out.add(
+                RecentEntry(
+                    uri = uri,
+                    name = obj.optString("name", "photo"),
+                    openedAt = obj.optLong("openedAt", 0L)
+                )
+            )
+        }
+        out
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+/** Stores the recent-photos list, replacing the previous one. */
+private fun storeRecents(context: Context, list: List<RecentEntry>) {
+    val arr = JSONArray()
+    for (entry in list) {
+        val obj = JSONObject()
+        obj.put("uri", entry.uri)
+        obj.put("name", entry.name)
+        obj.put("openedAt", entry.openedAt)
+        arr.put(obj)
+    }
+    val prefs = context.getSharedPreferences(
+        LIBRARY_PREFS_NAME, Context.MODE_PRIVATE
+    )
+    prefs.edit().putString("recent_list", arr.toString()).apply()
+}
+
+/**
+ * Records [uriString] as the most recently opened photo: an
+ * existing entry for the same URI moves to the front with a
+ * fresh timestamp, and the list is capped at [RECENT_MAX].
+ * Returns the updated list.
+ */
+private fun recordRecent(
+    context: Context,
+    uriString: String,
+    name: String
+): List<RecentEntry> {
+    val entry = RecentEntry(uriString, name, System.currentTimeMillis())
+    val next = ArrayList<RecentEntry>()
+    next.add(entry)
+    for (old in loadRecents(context)) {
+        if (old.uri != uriString) next.add(old)
+    }
+    val capped = next.take(RECENT_MAX)
+    storeRecents(context, capped)
+    return capped
+}
+
+/**
+ * Removes one entry from the recent-photos list. Only the list
+ * entry goes away: the original file and its saved edit params
+ * are left untouched. Returns the updated list.
+ */
+private fun removeRecent(context: Context, uriString: String): List<RecentEntry> {
+    val next = loadRecents(context).filter { it.uri != uriString }
+    storeRecents(context, next)
+    return next
+}
+
+/** Formats a recent entry's open time for the library list. */
+private fun formatRecentDate(millis: Long): String {
+    if (millis <= 0L) return ""
+    return SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.JAPAN)
+        .format(Date(millis))
+}
+
+/**
+ * Best-effort thumbnail for the recent-photos list (v0.8),
+ * without any extra library. Three routes, in order:
+ * 1. ContentResolver.loadThumbnail (API 29+), which lets the
+ *    provider render the thumbnail, DNG included where the
+ *    provider supports it.
+ * 2. A sampled BitmapFactory decode of the stream, which
+ *    covers JPEG / PNG on every API level (minSdk is 26, so
+ *    route 1 alone is not enough). EXIF orientation is applied
+ *    once, mirroring loadImage.
+ * 3. For a DNG the first two routes cannot decode, the
+ *    embedded preview extracted by DngParser, orientation
+ *    applied, downscaled to thumbnail size.
+ * Any failure (permission lost, file gone, undecodable data)
+ * returns null so the row can show a placeholder and a note
+ * instead of crashing.
+ */
+private fun loadRecentThumbnail(context: Context, uri: Uri): Bitmap? {
+    val resolver = context.contentResolver
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        try {
+            val thumb = resolver.loadThumbnail(uri, Size(192, 192), null)
+            if (thumb != null) return thumb
+        } catch (e: Exception) {
+            // Fall through to the manual routes below.
+        }
+    }
+    try {
+        val bounds = BitmapFactory.Options()
+        bounds.inJustDecodeBounds = true
+        resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        }
+        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 192 &&
+                bounds.outHeight / (sample * 2) >= 192
+            ) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options()
+            opts.inSampleSize = sample
+            val decoded = resolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+            if (decoded != null) {
+                val orientation = try {
+                    resolver.openInputStream(uri)?.use { stream ->
+                        ExifInterface(stream).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )
+                    } ?: ExifInterface.ORIENTATION_NORMAL
+                } catch (e: Exception) {
+                    ExifInterface.ORIENTATION_NORMAL
+                }
+                return ImageProcessor.downscaleTo(
+                    DngParser.applyOrientation(decoded, orientation), 192
+                )
+            }
+        }
+    } catch (e: Exception) {
+        // Fall through to the DNG preview route below.
+    }
+    try {
+        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: return null
+        if (!DngParser.isTiff(bytes)) return null
+        val info = DngParser.parse(bytes) ?: return null
+        val previewBytes = DngParser.extractLargestPreview(bytes, info)
+            ?: return null
+        val preview = BitmapFactory.decodeByteArray(
+            previewBytes, 0, previewBytes.size
+        ) ?: return null
+        return ImageProcessor.downscaleTo(
+            DngParser.applyOrientation(preview, info.orientation), 192
+        )
+    } catch (e: Exception) {
+        return null
+    }
 }
 
 private fun queryDisplayName(context: Context, uri: Uri): String {
@@ -786,6 +1000,97 @@ private fun RawLabScreen() {
     var showExportDialog by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var estimatedSizeText by remember { mutableStateOf("―") }
+    // Recent-photos library (v0.8), shown on the start screen
+    // while no photo is open.
+    var recents by remember { mutableStateOf(loadRecents(context)) }
+    // Edit history (v0.8): in-memory snapshot stacks for the
+    // currently open photo only. undoStack holds the params as
+    // they were BEFORE each committed change, newest last.
+    var undoStack by remember { mutableStateOf<List<EditParams>>(emptyList()) }
+    var redoStack by remember { mutableStateOf<List<EditParams>>(emptyList()) }
+    // Params snapshot taken when a slider gesture starts; it
+    // becomes the undo entry when the gesture ends with a
+    // different value (see beginEdit / endEdit below).
+    var gestureSnapshot by remember { mutableStateOf<EditParams?>(null) }
+    // Preset dialog (v0.8) and its save-name dialog.
+    var showPresetDialog by remember { mutableStateOf(false) }
+    var showPresetNameDialog by remember { mutableStateOf(false) }
+    var presetNameInput by remember { mutableStateOf("") }
+    var userPresets by remember { mutableStateOf(loadUserPresets(context)) }
+
+    /** Pushes the current params onto the undo stack. */
+    fun pushHistory() {
+        undoStack = (undoStack + params).takeLast(HISTORY_MAX)
+        redoStack = emptyList()
+    }
+
+    /**
+     * Applies [next] as one committed edit: the pre-change
+     * params go onto the undo stack and the redo stack clears.
+     * Used by the discrete operations (auto correction, preset
+     * apply, full reset, crop confirm). A no-change call records
+     * nothing.
+     */
+    fun applyCommitted(next: EditParams) {
+        if (next == params) return
+        pushHistory()
+        params = next
+    }
+
+    /**
+     * Slider gesture boundaries, wired to EditSlider through
+     * LocalEditGesture. beginEdit only remembers the pre-drag
+     * params; endEdit turns them into an undo entry if the
+     * value actually changed, so a drag that ends where it
+     * started (or a reset of an already-default slider) leaves
+     * no history entry.
+     */
+    fun beginEdit() {
+        if (gestureSnapshot == null) gestureSnapshot = params
+    }
+
+    fun endEdit() {
+        val snap = gestureSnapshot ?: return
+        gestureSnapshot = null
+        if (snap != params) {
+            undoStack = (undoStack + snap).takeLast(HISTORY_MAX)
+            redoStack = emptyList()
+        }
+    }
+
+    fun undoEdit() {
+        val prev = undoStack.lastOrNull() ?: return
+        redoStack = redoStack + params
+        undoStack = undoStack.dropLast(1)
+        params = prev
+        status = "元に戻しました"
+    }
+
+    fun redoEdit() {
+        val next = redoStack.lastOrNull() ?: return
+        undoStack = (undoStack + params).takeLast(HISTORY_MAX)
+        redoStack = redoStack.dropLast(1)
+        params = next
+        status = "やり直しました"
+    }
+
+    /**
+     * Back to the start screen (the recent-photos library).
+     * Saved edit params stay in storage, so reopening the photo
+     * restores them; only the in-memory state is cleared.
+     */
+    fun closePhoto() {
+        currentUri = null
+        loaded = null
+        edited = null
+        histogram = null
+        params = EditParams()
+        undoStack = emptyList()
+        redoStack = emptyList()
+        gestureSnapshot = null
+        cropMode = false
+        status = ""
+    }
 
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -799,6 +1104,17 @@ private fun RawLabScreen() {
             } catch (e: Exception) {
                 // Permission persistence is best-effort.
             }
+            // Record the open in the recent-photos library
+            // (v0.8). Done even if the load below fails, so a
+            // broken entry stays visible and removable there.
+            scope.launch {
+                recents = withContext(Dispatchers.IO) {
+                    recordRecent(
+                        context, uri.toString(),
+                        queryDisplayName(context, uri)
+                    )
+                }
+            }
             currentUri = uri
         }
     }
@@ -806,6 +1122,11 @@ private fun RawLabScreen() {
     LaunchedEffect(currentUri) {
         val uri = currentUri ?: return@LaunchedEffect
         cropMode = false
+        // The edit history belongs to one photo; switching
+        // photos starts it over (v0.8).
+        undoStack = emptyList()
+        redoStack = emptyList()
+        gestureSnapshot = null
         loading = true
         status = "読み込み中..."
         params = loadStoredParams(context, uri.toString())
@@ -933,8 +1254,29 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.7", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.8", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Spacer(modifier = Modifier.width(4.dp))
+            HistoryButton(
+                redo = false,
+                enabled = loaded != null && !cropMode && !loading &&
+                    undoStack.isNotEmpty(),
+                onClick = { undoEdit() }
+            )
+            HistoryButton(
+                redo = true,
+                enabled = loaded != null && !cropMode && !loading &&
+                    redoStack.isNotEmpty(),
+                onClick = { redoEdit() }
+            )
             Spacer(modifier = Modifier.weight(1f))
+            if (loaded != null) {
+                TextButton(
+                    onClick = { closePhoto() },
+                    enabled = !cropMode
+                ) {
+                    Text("閉じる")
+                }
+            }
             TextButton(
                 onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) },
                 enabled = !cropMode
@@ -942,7 +1284,7 @@ private fun RawLabScreen() {
                 Text("開く")
             }
             TextButton(
-                onClick = { params = EditParams() },
+                onClick = { applyCommitted(EditParams()) },
                 enabled = loaded != null && !cropMode
             ) {
                 Text("リセット")
@@ -1189,11 +1531,65 @@ private fun RawLabScreen() {
                     }
                 }
                 else -> {
-                    Text(
-                        text = "「開く」から DNG / JPEG / PNG を選んでください",
-                        color = Color(0xFF9AA0A6),
-                        fontSize = 14.sp
-                    )
+                    if (recents.isEmpty()) {
+                        Text(
+                            text = "「開く」から DNG / JPEG / PNG を選んでください",
+                            color = Color(0xFF9AA0A6),
+                            fontSize = 14.sp
+                        )
+                    } else {
+                        // Recent-photos library (v0.8): tapping a
+                        // row reopens the photo (its saved edits
+                        // are restored by the usual per-photo
+                        // storage); the delete button removes
+                        // only the list entry.
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = "最近開いた写真",
+                                fontSize = 13.sp,
+                                color = Color(0xFF9AA0A6)
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            for (entry in recents) {
+                                RecentRow(
+                                    entry = entry,
+                                    onOpen = {
+                                        scope.launch {
+                                            recents =
+                                                withContext(Dispatchers.IO) {
+                                                    recordRecent(
+                                                        context, entry.uri,
+                                                        entry.name
+                                                    )
+                                                }
+                                        }
+                                        currentUri = Uri.parse(entry.uri)
+                                    },
+                                    onRemove = {
+                                        scope.launch {
+                                            recents =
+                                                withContext(Dispatchers.IO) {
+                                                    removeRecent(
+                                                        context, entry.uri
+                                                    )
+                                                }
+                                        }
+                                    }
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "「開く」から新しい写真も選べます",
+                                fontSize = 11.sp,
+                                color = Color(0xFF9AA0A6)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1310,12 +1706,14 @@ private fun RawLabScreen() {
                     FilledTonalButton(
                         onClick = {
                             val r = draftRect.value
-                            params = params.copy(
-                                cropLeft = r.left,
-                                cropTop = r.top,
-                                cropRight = r.right,
-                                cropBottom = r.bottom,
-                                rotation = draftRotation
+                            applyCommitted(
+                                params.copy(
+                                    cropLeft = r.left,
+                                    cropTop = r.top,
+                                    cropRight = r.right,
+                                    cropBottom = r.bottom,
+                                    rotation = draftRotation
+                                )
                             )
                             cropMode = false
                         }
@@ -1325,6 +1723,16 @@ private fun RawLabScreen() {
                 }
             }
         } else {
+        // The edit-history gesture callbacks (v0.8) are only
+        // provided inside this panel, so an EditSlider elsewhere
+        // (the export dialog's quality slider) never records
+        // history.
+        CompositionLocalProvider(
+            LocalEditGesture provides EditGestureCallbacks(
+                onStart = { beginEdit() },
+                onEnd = { endEdit() }
+            )
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1806,6 +2214,7 @@ private fun RawLabScreen() {
                 )
             }
         }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1825,10 +2234,12 @@ private fun RawLabScreen() {
                             val auto = withContext(Dispatchers.Default) {
                                 ImageProcessor.autoLightParams(base)
                             }
-                            params = params.copy(
-                                exposure = auto.exposure,
-                                shadows = auto.shadows,
-                                highlights = auto.highlights
+                            applyCommitted(
+                                params.copy(
+                                    exposure = auto.exposure,
+                                    shadows = auto.shadows,
+                                    highlights = auto.highlights
+                                )
                             )
                             editCategory = EditCategory.LIGHT
                             status = String.format(
@@ -2081,6 +2492,36 @@ private fun RawLabScreen() {
                     style = stroke
                 )
             }
+            CategoryBarItem(
+                label = "プリセット",
+                selected = false,
+                onClick = {
+                    if (loaded != null) {
+                        userPresets = loadUserPresets(context)
+                        showPresetDialog = true
+                    } else {
+                        status = "写真を開いてからプリセットを使えます"
+                    }
+                }
+            ) { tint ->
+                // Preset glyph: three slider tracks with a knob
+                // on each, at different positions.
+                val knobX = listOf(0.38f, 0.64f, 0.46f)
+                for (row in 0 until 3) {
+                    val y = size.height * (0.26f + row * 0.24f)
+                    drawLine(
+                        color = tint,
+                        start = Offset(size.width * 0.14f, y),
+                        end = Offset(size.width * 0.86f, y),
+                        strokeWidth = 1.8.dp.toPx()
+                    )
+                    drawCircle(
+                        color = tint,
+                        radius = size.width * 0.09f,
+                        center = Offset(size.width * knobX[row], y)
+                    )
+                }
+            }
         }
         }
 
@@ -2284,6 +2725,140 @@ private fun RawLabScreen() {
             )
         }
 
+        if (showPresetDialog) {
+            AlertDialog(
+                onDismissRequest = { showPresetDialog = false },
+                title = { Text("プリセット") },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = "タップすると、そのプリセットの編集内容" +
+                                "（切り抜き・回転を含む）で現在の編集を置き換え" +
+                                "ます。カラーマトリクス変換とレンズ補正" +
+                                "（GainMap）のON/OFFは現像設定のため、プリ" +
+                                "セットには含まれません",
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "組み込み",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                        for (preset in BUILTIN_PRESETS) {
+                            PresetRow(
+                                name = preset.name,
+                                onApply = {
+                                    applyCommitted(preset.params)
+                                    showPresetDialog = false
+                                    status = "プリセット「" + preset.name +
+                                        "」を適用しました"
+                                },
+                                onDelete = null
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "自分のプリセット",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                        if (userPresets.isEmpty()) {
+                            Text(
+                                text = "まだ保存したプリセットはありません",
+                                fontSize = 11.sp,
+                                color = Color(0xFF9AA0A6),
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        }
+                        for (preset in userPresets) {
+                            PresetRow(
+                                name = preset.name,
+                                onApply = {
+                                    applyCommitted(preset.params)
+                                    showPresetDialog = false
+                                    status = "プリセット「" + preset.name +
+                                        "」を適用しました"
+                                },
+                                onDelete = {
+                                    userPresets = deleteUserPreset(
+                                        context, preset.name
+                                    )
+                                }
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        FilledTonalButton(
+                            onClick = {
+                                presetNameInput = ""
+                                showPresetNameDialog = true
+                            }
+                        ) {
+                            Text("現在の編集をプリセットとして保存")
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { showPresetDialog = false }) {
+                        Text("閉じる")
+                    }
+                }
+            )
+        }
+
+        if (showPresetNameDialog) {
+            AlertDialog(
+                onDismissRequest = { showPresetNameDialog = false },
+                title = { Text("プリセットを保存") },
+                text = {
+                    Column {
+                        OutlinedTextField(
+                            value = presetNameInput,
+                            onValueChange = { presetNameInput = it },
+                            label = { Text("名前") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "同じ名前の自分のプリセットがある場合は" +
+                                "上書きします",
+                            fontSize = 11.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                    }
+                },
+                confirmButton = {
+                    FilledTonalButton(
+                        onClick = {
+                            val name = presetNameInput.trim()
+                            if (name.isNotEmpty()) {
+                                userPresets = saveUserPreset(
+                                    context, name, params
+                                )
+                                showPresetNameDialog = false
+                                status = "プリセット「" + name +
+                                    "」を保存しました"
+                            }
+                        },
+                        enabled = presetNameInput.isNotBlank()
+                    ) {
+                        Text("保存")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showPresetNameDialog = false }) {
+                        Text("キャンセル")
+                    }
+                }
+            )
+        }
+
         if (exporting) {
             AlertDialog(
                 onDismissRequest = {},
@@ -2301,6 +2876,195 @@ private fun RawLabScreen() {
                 },
                 confirmButton = {}
             )
+        }
+    }
+}
+
+/**
+ * Undo / redo button for the top bar (v0.8): a curved arrow
+ * drawn on a Canvas (arc plus a two-line arrowhead at the
+ * arc's start). [redo] mirrors the glyph. The arrowhead angle
+ * math uses the drawArc convention (0 degrees = east, positive
+ * angles clockwise with y down): the undo head sits at 200
+ * degrees (upper left) with the tip pointing down-left, the
+ * redo head at 340 degrees (upper right) pointing down-right,
+ * and each arc sweeps 280 degrees the other way around.
+ */
+@Composable
+private fun HistoryButton(
+    redo: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val tint = if (enabled) Color(0xFFD0D3D8) else Color(0xFF55585E)
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clickable(enabled = enabled) { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.size(20.dp)) {
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val r = size.width * 0.33f
+            val headDeg = if (redo) 340.0 else 200.0
+            val sweep = if (redo) -280f else 280f
+            drawArc(
+                color = tint,
+                startAngle = headDeg.toFloat(),
+                sweepAngle = sweep,
+                useCenter = false,
+                topLeft = Offset(cx - r, cy - r),
+                size = androidx.compose.ui.geometry.Size(r * 2f, r * 2f),
+                style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round)
+            )
+            val headRad = headDeg * PI / 180.0
+            val tip = Offset(
+                cx + (r * cos(headRad)).toFloat(),
+                cy + (r * sin(headRad)).toFloat()
+            )
+            val sign = if (redo) -1.0 else 1.0
+            val dirX = sign * sin(headRad)
+            val dirY = -sign * cos(headRad)
+            val wingLen = size.width * 0.30f
+            for (wingSign in listOf(1.0, -1.0)) {
+                val a = wingSign * 140.0 * PI / 180.0
+                val wx = dirX * cos(a) - dirY * sin(a)
+                val wy = dirX * sin(a) + dirY * cos(a)
+                drawLine(
+                    color = tint,
+                    start = tip,
+                    end = Offset(
+                        tip.x + (wingLen * wx).toFloat(),
+                        tip.y + (wingLen * wy).toFloat()
+                    ),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+    }
+}
+
+/**
+ * One row of the recent-photos library (v0.8): thumbnail,
+ * display name, open date, and a delete button that removes
+ * only the list entry. The thumbnail loads asynchronously;
+ * while it loads, and when it cannot be produced at all (the
+ * file moved / was deleted, or the URI permission is gone), a
+ * neutral placeholder shows instead, with a short note in the
+ * failure case so a dead entry is recognisable before opening
+ * it. Opening a dead entry also fails gracefully through the
+ * usual load path's status message.
+ */
+@Composable
+private fun RecentRow(
+    entry: RecentEntry,
+    onOpen: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val context = LocalContext.current
+    var thumb by remember(entry.uri) { mutableStateOf<Bitmap?>(null) }
+    var thumbFailed by remember(entry.uri) { mutableStateOf(false) }
+    LaunchedEffect(entry.uri) {
+        val result = withContext(Dispatchers.IO) {
+            loadRecentThumbnail(context, Uri.parse(entry.uri))
+        }
+        if (result != null) {
+            thumb = result
+        } else {
+            thumbFailed = true
+        }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpen() }
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val currentThumb = thumb
+        if (currentThumb != null) {
+            Image(
+                bitmap = currentThumb.asImageBitmap(),
+                contentDescription = entry.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(56.dp)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .background(Color(0xFF2A2C30)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (thumbFailed) "!" else "…",
+                    fontSize = 14.sp,
+                    color = Color(0xFF9AA0A6)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = entry.name,
+                fontSize = 13.sp,
+                color = Color(0xFFE8EAED),
+                maxLines = 1
+            )
+            val dateText = formatRecentDate(entry.openedAt)
+            if (dateText.isNotEmpty()) {
+                Text(
+                    text = dateText,
+                    fontSize = 11.sp,
+                    color = Color(0xFF9AA0A6)
+                )
+            }
+            if (thumbFailed) {
+                Text(
+                    text = "サムネイルを表示できません（ファイルの移動・" +
+                        "削除、または権限切れの可能性があります）",
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp,
+                    color = Color(0xFFFFD54F)
+                )
+            }
+        }
+        TextButton(onClick = onRemove) {
+            Text("削除")
+        }
+    }
+}
+
+/**
+ * One row of the preset dialog (v0.8): tapping the row applies
+ * the preset; user presets additionally get a delete button
+ * (built-ins pass a null [onDelete] and cannot be deleted).
+ */
+@Composable
+private fun PresetRow(
+    name: String,
+    onApply: () -> Unit,
+    onDelete: (() -> Unit)?
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onApply() }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = name,
+            fontSize = 14.sp,
+            color = Color(0xFFE8EAED),
+            modifier = Modifier.weight(1f)
+        )
+        if (onDelete != null) {
+            TextButton(onClick = onDelete) {
+                Text("削除")
+            }
         }
     }
 }
@@ -2392,8 +3156,23 @@ private fun EditSlider(
     // latest onReset lambda even though the pointerInputs are
     // keyed only by the label.
     val currentOnReset by rememberUpdatedState(onReset)
+    // Edit history (v0.8): the gesture callbacks arrive through
+    // LocalEditGesture (provided only around the edit panel).
+    // A drag reports onStart on its first value change and
+    // onEnd from onValueChangeFinished, so the history gets one
+    // snapshot per committed drag, never one per intermediate
+    // value. A double-tap reset is bracketed the same way.
+    val gesture = LocalEditGesture.current
+    val currentGesture by rememberUpdatedState(gesture)
+    var gestureActive by remember { mutableStateOf(false) }
     val resetTap = Modifier.pointerInput(label) {
-        detectTapGestures(onDoubleTap = { currentOnReset() })
+        detectTapGestures(
+            onDoubleTap = {
+                currentGesture.onStart()
+                currentOnReset()
+                currentGesture.onEnd()
+            }
+        )
     }
     val sliderResetObserver = Modifier.pointerInput(label) {
         var lastTapUpMillis = 0L
@@ -2426,7 +3205,9 @@ private fun EditSlider(
                     continue
                 }
                 if (lastTapUpMillis != 0L && downTime - lastTapUpMillis <= 300L) {
+                    currentGesture.onStart()
                     currentOnReset()
+                    currentGesture.onEnd()
                     lastTapUpMillis = 0L
                 } else {
                     lastTapUpMillis = upTime
@@ -2458,7 +3239,19 @@ private fun EditSlider(
         }
         Slider(
             value = value,
-            onValueChange = onChange,
+            onValueChange = { v ->
+                if (!gestureActive) {
+                    gestureActive = true
+                    gesture.onStart()
+                }
+                onChange(v)
+            },
+            onValueChangeFinished = {
+                if (gestureActive) {
+                    gestureActive = false
+                    gesture.onEnd()
+                }
+            },
             valueRange = min..max,
             colors = SliderDefaults.colors(
                 thumbColor = Color(0xFFD0D3D8),
