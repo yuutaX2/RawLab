@@ -53,12 +53,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -71,7 +74,10 @@ import androidx.compose.ui.unit.sp
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -160,6 +166,13 @@ private data class CropRect(
 }
 
 private enum class CropDrag { NONE, MOVE, TL, TR, BL, BR }
+
+/**
+ * Slider categories shown in the bottom tool bar (v0.4.1).
+ * "自動" and "切り抜き" in the bar are actions, not categories,
+ * so they are not part of this enum.
+ */
+private enum class EditCategory { LIGHT, COLOR }
 
 /**
  * Moves one corner of [r] by (dnx, dny) in normalized coordinates,
@@ -667,6 +680,9 @@ private fun RawLabScreen() {
     val cropAspect = remember { mutableStateOf<Float?>(null) }
     var cropBase by remember { mutableStateOf<Bitmap?>(null) }
     var imageBoxSize by remember { mutableStateOf(IntSize.Zero) }
+    // Bottom tool bar category (v0.4.1): only the selected
+    // category's sliders are shown above the bar.
+    var editCategory by remember { mutableStateOf(EditCategory.LIGHT) }
     // Export dialog: settings are persisted, the dialog is shown
     // first and the actual export runs only after "書き出す".
     var exportSettings by remember { mutableStateOf(loadExportSettings(context)) }
@@ -802,7 +818,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.4", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.4.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.weight(1f))
             TextButton(
                 onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) },
@@ -1082,7 +1098,7 @@ private fun RawLabScreen() {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(264.dp)
+                    .height(272.dp)
                     .background(Color(0xFF1E2023))
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
@@ -1197,19 +1213,203 @@ private fun RawLabScreen() {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(264.dp)
+                .height(208.dp)
                 .background(Color(0xFF1E2023))
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilledTonalButton(
-                    onClick = {
+            when (editCategory) {
+                EditCategory.LIGHT -> {
+                    EditSlider(
+                        "露出", params.exposure, -3f, 3f, "%.2f",
+                        onReset = { params = params.copy(exposure = 0f) }
+                    ) {
+                        params = params.copy(exposure = it)
+                    }
+                    EditSlider(
+                        "コントラスト", params.contrast, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(contrast = 0f) }
+                    ) {
+                        params = params.copy(contrast = it)
+                    }
+                    EditSlider(
+                        "ハイライト", params.highlights, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(highlights = 0f) }
+                    ) {
+                        params = params.copy(highlights = it)
+                    }
+                    EditSlider(
+                        "シャドウ", params.shadows, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(shadows = 0f) }
+                    ) {
+                        params = params.copy(shadows = it)
+                    }
+                    EditSlider(
+                        "白レベル", params.whites, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(whites = 0f) }
+                    ) {
+                        params = params.copy(whites = it)
+                    }
+                    EditSlider(
+                        "黒レベル", params.blacks, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(blacks = 0f) }
+                    ) {
+                        params = params.copy(blacks = it)
+                    }
+                }
+                EditCategory.COLOR -> {
+                    EditSlider(
+                        "色温度", params.temperature, -100f, 100f, "%.0f",
+                        dotStart = Color(0xFF5B8DEF), dotEnd = Color(0xFFFFC93C),
+                        onReset = { params = params.copy(temperature = 0f) }
+                    ) {
+                        params = params.copy(temperature = it)
+                    }
+                    EditSlider(
+                        "色かぶり補正", params.tint, -100f, 100f, "%.0f",
+                        dotStart = Color(0xFF66BB6A), dotEnd = Color(0xFFD63384),
+                        onReset = { params = params.copy(tint = 0f) }
+                    ) {
+                        params = params.copy(tint = it)
+                    }
+                    EditSlider(
+                        "彩度", params.saturation, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(saturation = 0f) }
+                    ) {
+                        params = params.copy(saturation = it)
+                    }
+                    EditSlider(
+                        "自然な彩度", params.vibrance, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(vibrance = 0f) }
+                    ) {
+                        params = params.copy(vibrance = it)
+                    }
+                }
+            }
+            Text(
+                text = "ラベルや数値をダブルタップすると、その項目だけ初期値に戻ります",
+                fontSize = 11.sp,
+                color = Color(0xFF9AA0A6),
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            Text(
+                text = "画像を押している間、編集前が表示されます",
+                fontSize = 11.sp,
+                color = Color(0xFF9AA0A6),
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp)
+                .background(Color(0xFF191A1C))
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CategoryBarItem(
+                label = "自動",
+                selected = false,
+                onClick = {
+                    val base = loaded?.base
+                    if (base != null) {
+                        scope.launch {
+                            val auto = withContext(Dispatchers.Default) {
+                                ImageProcessor.autoLightParams(base)
+                            }
+                            params = params.copy(
+                                exposure = auto.exposure,
+                                shadows = auto.shadows,
+                                highlights = auto.highlights
+                            )
+                            editCategory = EditCategory.LIGHT
+                            status = String.format(
+                                "自動補正を適用しました（露出 %.2f / シャドウ %.0f / ハイライト %.0f）",
+                                auto.exposure, auto.shadows, auto.highlights
+                            )
+                        }
+                    }
+                }
+            ) { tint ->
+                // Sparkle: a four-point star.
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val r = size.width * 0.44f
+                val ir = r * 0.30f
+                val path = Path()
+                path.moveTo(cx, cy - r)
+                path.lineTo(cx + ir, cy - ir)
+                path.lineTo(cx + r, cy)
+                path.lineTo(cx + ir, cy + ir)
+                path.lineTo(cx, cy + r)
+                path.lineTo(cx - ir, cy + ir)
+                path.lineTo(cx - r, cy)
+                path.lineTo(cx - ir, cy - ir)
+                path.close()
+                drawPath(path, color = tint)
+            }
+            CategoryBarItem(
+                label = "ライト",
+                selected = editCategory == EditCategory.LIGHT,
+                onClick = { editCategory = EditCategory.LIGHT }
+            ) { tint ->
+                // Sun: a circle with eight rays.
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                drawCircle(
+                    color = tint,
+                    radius = size.width * 0.19f,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 1.8.dp.toPx())
+                )
+                for (i in 0 until 8) {
+                    val a = i * PI / 4.0
+                    val r1 = size.width * 0.29f
+                    val r2 = size.width * 0.42f
+                    drawLine(
+                        color = tint,
+                        start = Offset(
+                            cx + (cos(a) * r1).toFloat(),
+                            cy + (sin(a) * r1).toFloat()
+                        ),
+                        end = Offset(
+                            cx + (cos(a) * r2).toFloat(),
+                            cy + (sin(a) * r2).toFloat()
+                        ),
+                        strokeWidth = 1.8.dp.toPx()
+                    )
+                }
+            }
+            CategoryBarItem(
+                label = "カラー",
+                selected = editCategory == EditCategory.COLOR,
+                onClick = { editCategory = EditCategory.COLOR }
+            ) { tint ->
+                // Three overlapping circles (color mixing).
+                val rad = size.width * 0.23f
+                val stroke = Stroke(width = 1.8.dp.toPx())
+                drawCircle(
+                    color = tint, radius = rad,
+                    center = Offset(size.width * 0.36f, size.height * 0.36f),
+                    style = stroke
+                )
+                drawCircle(
+                    color = tint, radius = rad,
+                    center = Offset(size.width * 0.64f, size.height * 0.36f),
+                    style = stroke
+                )
+                drawCircle(
+                    color = tint, radius = rad,
+                    center = Offset(size.width * 0.5f, size.height * 0.62f),
+                    style = stroke
+                )
+            }
+            CategoryBarItem(
+                label = "切り抜き",
+                selected = false,
+                onClick = {
+                    if (loaded != null) {
                         draftRect.value = CropRect(
                             params.cropLeft, params.cropTop,
                             params.cropRight, params.cropBottom
@@ -1217,60 +1417,25 @@ private fun RawLabScreen() {
                         draftRotation = params.rotation
                         cropAspect.value = null
                         cropMode = true
-                    },
-                    enabled = loaded != null
-                ) {
-                    Text("切り抜き")
+                    }
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "回転と切り抜きができます",
-                    fontSize = 11.sp,
-                    color = Color(0xFF9AA0A6)
+            ) { tint ->
+                // Two overlapping squares (crop glyph).
+                val stroke = Stroke(width = 1.8.dp.toPx())
+                val sq = size.width * 0.52f
+                drawRect(
+                    color = tint,
+                    topLeft = Offset(size.width * 0.12f, size.height * 0.12f),
+                    size = androidx.compose.ui.geometry.Size(sq, sq),
+                    style = stroke
+                )
+                drawRect(
+                    color = tint,
+                    topLeft = Offset(size.width * 0.36f, size.height * 0.36f),
+                    size = androidx.compose.ui.geometry.Size(sq, sq),
+                    style = stroke
                 )
             }
-            EditSlider("露出", params.exposure, -3f, 3f, "%.2f") {
-                params = params.copy(exposure = it)
-            }
-            EditSlider("コントラスト", params.contrast, -100f, 100f, "%.0f") {
-                params = params.copy(contrast = it)
-            }
-            EditSlider("ハイライト", params.highlights, -100f, 100f, "%.0f") {
-                params = params.copy(highlights = it)
-            }
-            EditSlider("シャドウ", params.shadows, -100f, 100f, "%.0f") {
-                params = params.copy(shadows = it)
-            }
-            EditSlider("白レベル", params.whites, -100f, 100f, "%.0f") {
-                params = params.copy(whites = it)
-            }
-            EditSlider("黒レベル", params.blacks, -100f, 100f, "%.0f") {
-                params = params.copy(blacks = it)
-            }
-            EditSlider(
-                "色温度", params.temperature, -100f, 100f, "%.0f",
-                dotStart = Color(0xFF5B8DEF), dotEnd = Color(0xFFFFC93C)
-            ) {
-                params = params.copy(temperature = it)
-            }
-            EditSlider(
-                "色かぶり補正", params.tint, -100f, 100f, "%.0f",
-                dotStart = Color(0xFF66BB6A), dotEnd = Color(0xFFD63384)
-            ) {
-                params = params.copy(tint = it)
-            }
-            EditSlider("彩度", params.saturation, -100f, 100f, "%.0f") {
-                params = params.copy(saturation = it)
-            }
-            EditSlider("自然な彩度", params.vibrance, -100f, 100f, "%.0f") {
-                params = params.copy(vibrance = it)
-            }
-            Text(
-                text = "画像を押している間、編集前が表示されます",
-                fontSize = 11.sp,
-                color = Color(0xFF9AA0A6),
-                modifier = Modifier.padding(top = 4.dp)
-            )
         }
         }
 
@@ -1306,7 +1471,12 @@ private fun RawLabScreen() {
                             EditSlider(
                                 "JPEG品質",
                                 settingsNow.jpegQuality.toFloat(),
-                                10f, 100f, "%.0f"
+                                10f, 100f, "%.0f",
+                                onReset = {
+                                    val next = settingsNow.copy(jpegQuality = 95)
+                                    exportSettings = next
+                                    storeExportSettings(context, next)
+                                }
                             ) {
                                 val next = settingsNow.copy(
                                     jpegQuality = it.roundToInt().coerceIn(10, 100)
@@ -1514,8 +1684,21 @@ private fun EditSlider(
     format: String,
     dotStart: Color? = null,
     dotEnd: Color? = null,
+    onReset: () -> Unit = {},
     onChange: (Float) -> Unit
 ) {
+    // Double-tap reset is attached to the label and the value
+    // text only. The slider itself is left alone: a pointerInput
+    // tap detector on (or around) the slider risks fighting its
+    // drag handling, and Material Slider also jumps the thumb to
+    // a tapped position, which would fight the reset.
+    // rememberUpdatedState keeps the handler pointed at the
+    // latest onReset lambda even though pointerInput is keyed
+    // only by the label.
+    val currentOnReset by rememberUpdatedState(onReset)
+    val resetTap = Modifier.pointerInput(label) {
+        detectTapGestures(onDoubleTap = { currentOnReset() })
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1526,7 +1709,9 @@ private fun EditSlider(
             text = label,
             fontSize = 13.sp,
             color = Color(0xFFE8EAED),
-            modifier = Modifier.width(92.dp)
+            modifier = Modifier
+                .width(92.dp)
+                .then(resetTap)
         )
         if (dotStart != null) {
             Box(
@@ -1560,8 +1745,44 @@ private fun EditSlider(
             fontSize = 12.sp,
             color = Color(0xFF9AA0A6),
             textAlign = TextAlign.End,
-            modifier = Modifier.width(48.dp)
+            modifier = Modifier
+                .width(48.dp)
+                .then(resetTap)
         )
+    }
+}
+
+/**
+ * One item of the bottom category tool bar (v0.4.1): a geometric
+ * icon drawn on a Canvas plus a label. The icon is drawn by
+ * [drawIcon] in the given tint; the selected item gets the same
+ * neutral light-gray highlight the app's chips use, never a
+ * brand color.
+ */
+@Composable
+private fun CategoryBarItem(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    drawIcon: DrawScope.(Color) -> Unit
+) {
+    val tint = if (selected) Color(0xFF1A1B1D) else Color(0xFFB8BBC0)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .padding(horizontal = 4.dp)
+            .background(
+                if (selected) Color(0xFFD0D3D8) else Color.Transparent,
+                RoundedCornerShape(12.dp)
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 6.dp)
+    ) {
+        Canvas(modifier = Modifier.size(24.dp)) {
+            drawIcon(tint)
+        }
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(text = label, fontSize = 11.sp, color = tint)
     }
 }
 
