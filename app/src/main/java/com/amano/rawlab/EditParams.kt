@@ -7,6 +7,11 @@ import org.json.JSONObject
  * exposure is in EV, everything else is -100..+100.
  * Temperature / tint follow the usual convention: positive
  * temperature warms the image, positive tint adds magenta.
+ *
+ * Crop is stored as normalized coordinates (0..1) in the space of
+ * the image AFTER [rotation] has been applied, matching the order
+ * ImageProcessor.apply processes geometry (rotate, then crop).
+ * Rotation is clockwise degrees: one of 0 / 90 / 180 / 270.
  */
 data class EditParams(
     val exposure: Float = 0f,
@@ -18,9 +23,22 @@ data class EditParams(
     val temperature: Float = 0f,
     val tint: Float = 0f,
     val saturation: Float = 0f,
-    val vibrance: Float = 0f
+    val vibrance: Float = 0f,
+    val cropLeft: Float = 0f,
+    val cropTop: Float = 0f,
+    val cropRight: Float = 1f,
+    val cropBottom: Float = 1f,
+    val rotation: Int = 0
 ) {
     fun isDefault(): Boolean = this == EditParams()
+
+    /** True when every pixel-level slider is at its neutral value. */
+    fun hasNoPixelEdits(): Boolean {
+        return exposure == 0f && contrast == 0f && highlights == 0f &&
+            shadows == 0f && whites == 0f && blacks == 0f &&
+            temperature == 0f && tint == 0f && saturation == 0f &&
+            vibrance == 0f
+    }
 
     fun toJson(): String {
         val o = JSONObject()
@@ -34,6 +52,11 @@ data class EditParams(
         o.put("tint", tint.toDouble())
         o.put("saturation", saturation.toDouble())
         o.put("vibrance", vibrance.toDouble())
+        o.put("cropLeft", cropLeft.toDouble())
+        o.put("cropTop", cropTop.toDouble())
+        o.put("cropRight", cropRight.toDouble())
+        o.put("cropBottom", cropBottom.toDouble())
+        o.put("rotation", rotation)
         return o.toString()
     }
 
@@ -42,6 +65,14 @@ data class EditParams(
             if (text.isNullOrEmpty()) return EditParams()
             return try {
                 val o = JSONObject(text)
+                // Crop keys were added in v0.3; older saved JSON has
+                // none of them, so every read needs a default.
+                val cl = o.optDouble("cropLeft", 0.0).toFloat().coerceIn(0f, 1f)
+                val ct = o.optDouble("cropTop", 0.0).toFloat().coerceIn(0f, 1f)
+                val cr = o.optDouble("cropRight", 1.0).toFloat().coerceIn(0f, 1f)
+                val cb = o.optDouble("cropBottom", 1.0).toFloat().coerceIn(0f, 1f)
+                val rawRotation = o.optInt("rotation", 0)
+                val normalizedRotation = ((rawRotation % 360) + 360) % 360
                 EditParams(
                     exposure = o.optDouble("exposure", 0.0).toFloat(),
                     contrast = o.optDouble("contrast", 0.0).toFloat(),
@@ -52,7 +83,12 @@ data class EditParams(
                     temperature = o.optDouble("temperature", 0.0).toFloat(),
                     tint = o.optDouble("tint", 0.0).toFloat(),
                     saturation = o.optDouble("saturation", 0.0).toFloat(),
-                    vibrance = o.optDouble("vibrance", 0.0).toFloat()
+                    vibrance = o.optDouble("vibrance", 0.0).toFloat(),
+                    cropLeft = if (cr - cl >= 0.01f) cl else 0f,
+                    cropTop = if (cb - ct >= 0.01f) ct else 0f,
+                    cropRight = if (cr - cl >= 0.01f) cr else 1f,
+                    cropBottom = if (cb - ct >= 0.01f) cb else 1f,
+                    rotation = (normalizedRotation / 90) * 90
                 )
             } catch (e: Exception) {
                 EditParams()
