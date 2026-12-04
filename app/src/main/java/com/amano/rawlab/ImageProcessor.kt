@@ -2,6 +2,7 @@ package com.amano.rawlab
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import kotlin.math.exp
 import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -17,8 +18,10 @@ import kotlin.math.roundToInt
  * 2. Pixel edits in LINEAR space: each sRGB value is linearized with
  *    a 2.2 power, white balance (temperature / tint) is applied
  *    first, then exposure, whites/blacks levels, shadows/highlights,
- *    contrast and saturation/vibrance, and the result is encoded
- *    back with the inverse gamma. Working in linear space makes the
+ *    contrast, the parametric tone curve (v0.5, defined in gamma
+ *    space like a display-referred curve and mapped through a LUT)
+ *    and saturation/vibrance, and the result is encoded back with
+ *    the inverse gamma. Working in linear space makes the
  *    white-balance gains and the exposure multiplier behave the way
  *    they do in a real RAW developer.
  * When every pixel slider is neutral, apply() returns the geometry
@@ -72,6 +75,10 @@ object ImageProcessor {
         val vibBase = p.vibrance / 100.0
         val shadowAmt = p.shadows / 100.0 * 0.35
         val highlightAmt = p.highlights / 100.0 * 0.35
+        // Parametric tone curve LUT (linear in -> linear out),
+        // built once per apply() call; null when all four curve
+        // sliders are neutral, which keeps the default path exact.
+        val curveLut = if (p.hasNoCurveEdits()) null else buildToneCurveLut(p)
 
         for (i in pixels.indices) {
             val px = pixels[i]
@@ -114,6 +121,20 @@ object ImageProcessor {
             g = (g - contrastPivot) * contrastFactor + contrastPivot
             b = (b - contrastPivot) * contrastFactor + contrastPivot
 
+            // Parametric tone curve, after contrast (v0.5). The
+            // LUT is indexed by the linear value, like encode().
+            if (curveLut != null) {
+                r = curveLut[
+                    (r.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
+                ].toDouble()
+                g = curveLut[
+                    (g.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
+                ].toDouble()
+                b = curveLut[
+                    (b.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
+                ].toDouble()
+            }
+
             // Saturation and vibrance (vibrance spares already-saturated pixels).
             val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
             val maxCh = maxOf(r, g, b)
@@ -130,6 +151,73 @@ object ImageProcessor {
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
+    }
+
+    /**
+     * Shift of the parametric tone curve at gamma-space position
+     * [x] (0..1). Each of the four region sliders contributes a
+     * Gaussian-weighted share (centers 0.125 / 0.375 / 0.625 /
+     * 0.875, sigma 0.25); the weighted average of the four
+     * amounts is scaled by 0.28 and by a 4x(1-x) pin factor, so
+     * the shift is exactly zero at both endpoints (input 0 stays
+     * 0, input 1 stays 1) and bounded everywhere. The parameters
+     * were verified numerically (Python) to keep the curve
+     * monotonic for every slider combination in -100..+100:
+     * the worst-case minimum slope over a grid of combinations
+     * was +0.096. All amounts 0 gives an exact 0 shift.
+     */
+    private fun toneCurveDelta(
+        x: Double,
+        shadows: Double,
+        darks: Double,
+        lights: Double,
+        highlights: Double
+    ): Double {
+        val centers = doubleArrayOf(0.125, 0.375, 0.625, 0.875)
+        val amounts = doubleArrayOf(shadows, darks, lights, highlights)
+        var weighted = 0.0
+        var weightSum = 0.0
+        for (i in 0 until 4) {
+            val d = (x - centers[i]) / 0.25
+            val w = exp(-0.5 * d * d)
+            weighted += amounts[i] * w
+            weightSum += w
+        }
+        val pin = 4.0 * x * (1.0 - x)
+        return 0.28 * pin * weighted / (weightSum + 0.30)
+    }
+
+    /**
+     * Builds the tone curve as a 4096-step LUT indexed by the
+     * LINEAR channel value (same indexing as the gamma encode in
+     * apply()). The curve itself is evaluated in gamma space:
+     * x = v^(1/2.2), y = clamp(x + delta(x)), out = y^2.2.
+     * A running maximum over the LUT entries guarantees the
+     * sampled curve is non-decreasing even at extreme slider
+     * combinations; the endpoints are pinned to 0 and 1.
+     */
+    private fun buildToneCurveLut(p: EditParams): FloatArray {
+        val sh = p.curveShadows / 100.0
+        val dk = p.curveDarks / 100.0
+        val lt = p.curveLights / 100.0
+        val hi = p.curveHighlights / 100.0
+        val lut = FloatArray(4096)
+        var runningMax = 0.0
+        for (i in 0 until 4096) {
+            val v = i / 4095.0
+            val x = v.pow(1.0 / 2.2)
+            val y = (x + toneCurveDelta(x, sh, dk, lt, hi)).coerceIn(0.0, 1.0)
+            var out = y.pow(2.2)
+            if (out < runningMax) {
+                out = runningMax
+            } else {
+                runningMax = out
+            }
+            lut[i] = out.toFloat()
+        }
+        lut[0] = 0f
+        lut[4095] = 1f
+        return lut
     }
 
     /**
