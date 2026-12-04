@@ -2,6 +2,7 @@ package com.amano.rawlab
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -238,6 +239,69 @@ object ImageProcessor {
             y0 = y1
         }
         return out
+    }
+
+    /**
+     * Simple automatic light correction, computed from the
+     * luminance histogram of the (unedited) working image.
+     *
+     * - Exposure: shifts the median luminance toward a mid-gray
+     *   target (118 in gamma space), expressed in EV and clamped
+     *   to +/-1.5 so a mostly black or mostly white scene is not
+     *   pushed to an extreme.
+     * - Shadows: lifted when the dark end (5th percentile) is
+     *   crushed near black, up to +70.
+     * - Highlights: pulled down when the bright end (95th
+     *   percentile) sits at the clipping point, down to -70.
+     *
+     * Returns an EditParams with only exposure / shadows /
+     * highlights set; the caller merges those three fields into
+     * the current parameters so color, crop and rotation survive.
+     */
+    fun autoLightParams(src: Bitmap): EditParams {
+        val sampleW = minOf(src.width, 256)
+        val sampleH = minOf(src.height, 256)
+        if (sampleW <= 0 || sampleH <= 0) return EditParams()
+        val small = Bitmap.createScaledBitmap(src, sampleW, sampleH, false)
+        val pixels = IntArray(sampleW * sampleH)
+        small.getPixels(pixels, 0, sampleW, 0, 0, sampleW, sampleH)
+        if (small !== src) small.recycle()
+        val bins = IntArray(256)
+        for (px in pixels) {
+            val lum = (
+                0.2126 * ((px shr 16) and 0xFF) +
+                    0.7152 * ((px shr 8) and 0xFF) +
+                    0.0722 * (px and 0xFF)
+                ).roundToInt().coerceIn(0, 255)
+            bins[lum]++
+        }
+        val total = pixels.size.toDouble()
+        fun percentile(frac: Double): Int {
+            val target = total * frac
+            var acc = 0L
+            for (i in 0 until 256) {
+                acc += bins[i]
+                if (acc >= target) return i
+            }
+            return 255
+        }
+        val median = percentile(0.5)
+        val p5 = percentile(0.05)
+        val p95 = percentile(0.95)
+        val exposure = if (median > 0) {
+            log2(118.0 / median.toDouble()).toFloat().coerceIn(-1.5f, 1.5f)
+        } else {
+            // More than half of the sample is pure black; give the
+            // maximum lift rather than dividing by zero.
+            1.5f
+        }
+        val shadows = ((30 - p5) * 1.5).toFloat().coerceIn(0f, 70f)
+        val highlights = (-(p95 - 235) * 2.0).toFloat().coerceIn(-70f, 0f)
+        return EditParams(
+            exposure = exposure,
+            shadows = shadows,
+            highlights = highlights
+        )
     }
 
     /** Returns 3 arrays of 256 bins (R, G, B). */
