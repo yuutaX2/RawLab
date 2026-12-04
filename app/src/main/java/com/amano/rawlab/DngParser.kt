@@ -2,7 +2,9 @@ package com.amano.rawlab
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import kotlin.math.abs
 import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
  * Pure-Kotlin minimal DNG (TIFF) parser and simple developer.
@@ -11,7 +13,10 @@ import kotlin.math.pow
  * - TIFF header, both byte orders (II / MM)
  * - Enumerates IFD0, SubIFDs and the Exif IFD pointer chain
  * - Reads Make / Model, image size, compression, CFA pattern,
- *   BlackLevel / WhiteLevel, AsShotNeutral and Orientation (tag 274)
+ *   BlackLevel / WhiteLevel, AsShotNeutral and Orientation (tag 274),
+ *   plus the v0.5 colour tags: ColorMatrix1 / 2 (50721 / 50722),
+ *   CalibrationIlluminant1 / 2 (50778 / 50779) and
+ *   AsShotWhitePoint (50736)
  * - Extracts the largest embedded JPEG preview
  * - Develops only uncompressed (Compression = 1) RAW data. Full
  *   resolution uses a simple bilinear demosaic; when the output has
@@ -19,6 +24,10 @@ import kotlin.math.pow
  *   binning instead, because sampling a strided grid as if it were
  *   a Bayer grid destroys the colours. Anything else returns null
  *   so the caller can fall back to the embedded preview and say so.
+ * - When the file carries ColorMatrix1 / 2, the developed pixels
+ *   are converted from camera RGB to sRGB with the interpolated
+ *   matrix (see colorConversionMatrix) unless the caller opts out
+ *   with useColorMatrix = false.
  */
 data class DngInfo(
     val make: String,
@@ -37,7 +46,18 @@ data class DngInfo(
     val previewOffset: Long,
     val previewLength: Long,
     val ifdCount: Int,
-    val orientation: Int = 1
+    val orientation: Int = 1,
+    // Colour conversion tags (v0.5). colorMatrix1 / 2 are the
+    // 3x3 XYZ -> camera matrices (row-major, 9 values) stored as
+    // SRATIONAL; null when the file does not carry them.
+    val colorMatrix1: DoubleArray? = null,
+    val colorMatrix2: DoubleArray? = null,
+    // Standard EXIF light source values (21 = D65, 17 = Std A
+    // for the Xperia sample); 0 when absent.
+    val calibrationIlluminant1: Int = 0,
+    val calibrationIlluminant2: Int = 0,
+    // AsShotWhitePoint xy chromaticity (2 values), when present.
+    val asShotWhitePoint: DoubleArray? = null
 ) {
     val isUncompressedRaw: Boolean
         get() = compression == 1 && stripOffsets.isNotEmpty() && width > 0 && height > 0
@@ -293,6 +313,26 @@ object DngParser {
                             null
                         }
                     }
+                    // Colour conversion tags (v0.5), stored in the
+                    // same IFD as the RAW data in practice.
+                    val cm1 = ent[50721]?.let {
+                        val d = entryDoubles(reader, it)
+                        if (d.size >= 9) d.copyOf(9) else null
+                    }
+                    val cm2 = ent[50722]?.let {
+                        val d = entryDoubles(reader, it)
+                        if (d.size >= 9) d.copyOf(9) else null
+                    }
+                    val ill1 = ent[50778]?.let {
+                        entryLongs(reader, it).firstOrNull()?.toInt()
+                    } ?: 0
+                    val ill2 = ent[50779]?.let {
+                        entryLongs(reader, it).firstOrNull()?.toInt()
+                    } ?: 0
+                    val whitePoint = ent[50736]?.let {
+                        val d = entryDoubles(reader, it)
+                        if (d.size >= 2) d.copyOf(2) else null
+                    }
                     bestRaw = DngInfo(
                         make = make,
                         model = model,
@@ -309,7 +349,12 @@ object DngParser {
                         rowsPerStrip = if (rps > 0) rps else h,
                         previewOffset = -1L,
                         previewLength = 0L,
-                        ifdCount = 0
+                        ifdCount = 0,
+                        colorMatrix1 = cm1,
+                        colorMatrix2 = cm2,
+                        calibrationIlluminant1 = ill1,
+                        calibrationIlluminant2 = ill2,
+                        asShotWhitePoint = whitePoint
                     )
                 }
             }
@@ -351,6 +396,226 @@ object DngParser {
         return bytes.copyOfRange(start, start + len)
     }
 
+    // ---- 3x3 matrix helpers (row-major DoubleArray(9)) ----
+
+    private fun invert3x3(m: DoubleArray): DoubleArray? {
+        val a = m[0]
+        val b = m[1]
+        val c = m[2]
+        val d = m[3]
+        val e = m[4]
+        val f = m[5]
+        val g = m[6]
+        val h = m[7]
+        val i = m[8]
+        val det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+        if (abs(det) < 1e-12) return null
+        val s = 1.0 / det
+        return doubleArrayOf(
+            (e * i - f * h) * s, (c * h - b * i) * s, (b * f - c * e) * s,
+            (f * g - d * i) * s, (a * i - c * g) * s, (c * d - a * f) * s,
+            (d * h - e * g) * s, (b * g - a * h) * s, (a * e - b * d) * s
+        )
+    }
+
+    private fun matMul3(a: DoubleArray, b: DoubleArray): DoubleArray {
+        val out = DoubleArray(9)
+        for (row in 0 until 3) {
+            for (col in 0 until 3) {
+                out[row * 3 + col] =
+                    a[row * 3] * b[col] + a[row * 3 + 1] * b[3 + col] +
+                    a[row * 3 + 2] * b[6 + col]
+            }
+        }
+        return out
+    }
+
+    private fun matVec3(m: DoubleArray, v: DoubleArray): DoubleArray {
+        return doubleArrayOf(
+            m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+            m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+            m[6] * v[0] + m[7] * v[1] + m[8] * v[2]
+        )
+    }
+
+    // Planckian locus anchors in CIE 1931 xy, 2856K (illuminant
+    // A) up to 6500K, used as the reference curve when a file has
+    // no AsShotWhitePoint of its own.
+    private val locusX = doubleArrayOf(
+        0.44757, 0.43692, 0.40536, 0.38052, 0.35936,
+        0.34466, 0.33245, 0.32211, 0.31348
+    )
+    private val locusY = doubleArrayOf(
+        0.40745, 0.40405, 0.39071, 0.37681, 0.36107,
+        0.35536, 0.34109, 0.33172, 0.32363
+    )
+
+    /** Distance from (x, y) to the Planckian locus polyline or D65. */
+    private fun locusDistance(x: Double, y: Double): Double {
+        var best = sqrt(
+            (x - 0.31271) * (x - 0.31271) + (y - 0.32902) * (y - 0.32902)
+        )
+        for (i in 0 until locusX.size - 1) {
+            val ax = locusX[i]
+            val ay = locusY[i]
+            val bx = locusX[i + 1]
+            val by = locusY[i + 1]
+            val abx = bx - ax
+            val aby = by - ay
+            val lenSq = abx * abx + aby * aby
+            val t = if (lenSq > 0.0) {
+                (((x - ax) * abx + (y - ay) * aby) / lenSq).coerceIn(0.0, 1.0)
+            } else {
+                0.0
+            }
+            val dx = x - (ax + t * abx)
+            val dy = y - (ay + t * aby)
+            val d = sqrt(dx * dx + dy * dy)
+            if (d < best) best = d
+        }
+        return best
+    }
+
+    /**
+     * Builds the combined colour conversion for a DNG: a row-major
+     * 3x3 matrix that maps white-balanced linear camera RGB to
+     * linear sRGB, or null when the file lacks the tags (or they
+     * fail the sanity checks), in which case callers keep the
+     * historical behaviour of treating camera RGB as sRGB.
+     *
+     * Steps:
+     * 1. Interpolate the two calibration matrices,
+     *    CM(t) = (1 - t) * CM2 + t * CM1. The scene white implied
+     *    by a candidate t is inv(CM(t)) * AsShotNeutral; t is the
+     *    value (coarse search in 0.05 steps, then two refinement
+     *    rounds) whose white chromaticity comes closest to the
+     *    Planckian locus / D65 - or to the file's own
+     *    AsShotWhitePoint xy when it has one.
+     * 2. XYZ = inv(CM(t)) applied to the UNBALANCED camera RGB.
+     *    ColorMatrix maps XYZ to camera RGB before white balance,
+     *    so for the white-balanced pixels the developers produce,
+     *    the neutral has to be folded back in: the combined
+     *    matrix is XYZtoSRGB * Bradford * inv(CM(t)) *
+     *    diag(AsShotNeutral). (Applying inv(CM) directly to the
+     *    balanced values was verified numerically to give a
+     *    strong blue cast on the Xperia sample.)
+     * 3. Bradford adaptation from the scene white (the XYZ from
+     *    step 2 applied to AsShotNeutral) to D65, then the
+     *    standard XYZ -> sRGB matrix.
+     * The result is normalised so a neutral (1, 1, 1) maps to
+     * (1, 1, 1): before normalising, the three row sums (the
+     * image of the neutral) must form a near-equal gray, which
+     * doubles as a sanity check on the whole chain.
+     */
+    fun colorConversionMatrix(info: DngInfo): DoubleArray? {
+        val cm1 = info.colorMatrix1 ?: return null
+        val cm2 = info.colorMatrix2 ?: return null
+        val neutralF = info.asShotNeutral ?: return null
+        if (cm1.size < 9 || cm2.size < 9) return null
+        val neutral = DoubleArray(3) { neutralF[it].toDouble() }
+        if (neutral[0] <= 0.0 || neutral[1] <= 0.0 || neutral[2] <= 0.0) {
+            return null
+        }
+        val wp = info.asShotWhitePoint
+        val wpRef = if (wp != null && wp.size >= 2 && wp[1] > 0.0) wp else null
+
+        fun whiteXy(t: Double): DoubleArray? {
+            val cm = DoubleArray(9) { i -> (1.0 - t) * cm2[i] + t * cm1[i] }
+            val inv = invert3x3(cm) ?: return null
+            val w = matVec3(inv, neutral)
+            val s = w[0] + w[1] + w[2]
+            if (s <= 0.0) return null
+            return doubleArrayOf(w[0] / s, w[1] / s)
+        }
+
+        fun distanceFor(t: Double): Double {
+            val xy = whiteXy(t) ?: return Double.MAX_VALUE
+            return if (wpRef != null) {
+                val dx = xy[0] - wpRef[0]
+                val dy = xy[1] - wpRef[1]
+                sqrt(dx * dx + dy * dy)
+            } else {
+                locusDistance(xy[0], xy[1])
+            }
+        }
+
+        var bestT = -1.0
+        var bestD = Double.MAX_VALUE
+        var scanT = 0.0
+        while (scanT <= 1.0001) {
+            val d = distanceFor(scanT.coerceIn(0.0, 1.0))
+            if (d < bestD) {
+                bestD = d
+                bestT = scanT.coerceIn(0.0, 1.0)
+            }
+            scanT += 0.05
+        }
+        if (bestT < 0.0) return null
+        var step = 0.05
+        repeat(2) {
+            step /= 5.0
+            var cand = bestT - step * 5.0
+            val end = bestT + step * 5.0
+            while (cand <= end + 1e-9) {
+                val c = cand.coerceIn(0.0, 1.0)
+                val d = distanceFor(c)
+                if (d < bestD) {
+                    bestD = d
+                    bestT = c
+                }
+                cand += step
+            }
+        }
+
+        val cmT = DoubleArray(9) { i -> (1.0 - bestT) * cm2[i] + bestT * cm1[i] }
+        val inv = invert3x3(cmT) ?: return null
+        val white = matVec3(inv, neutral)
+        if (white[1] <= 0.0) return null
+        val ws = DoubleArray(3) { white[it] / white[1] }
+
+        // Bradford chromatic adaptation, scene white -> D65.
+        val bfd = doubleArrayOf(
+            0.8951, 0.2664, -0.1614,
+            -0.7502, 1.7135, 0.0367,
+            0.0389, -0.0685, 1.0296
+        )
+        val coneSrc = matVec3(bfd, ws)
+        val coneDst = matVec3(bfd, doubleArrayOf(0.95047, 1.0, 1.08883))
+        if (coneSrc[0] == 0.0 || coneSrc[1] == 0.0 || coneSrc[2] == 0.0) {
+            return null
+        }
+        val diag = DoubleArray(9)
+        diag[0] = coneDst[0] / coneSrc[0]
+        diag[4] = coneDst[1] / coneSrc[1]
+        diag[8] = coneDst[2] / coneSrc[2]
+        val invBfd = invert3x3(bfd) ?: return null
+        val adapt = matMul3(matMul3(invBfd, diag), bfd)
+        val xyzToSrgb = doubleArrayOf(
+            3.2406, -1.5372, -0.4986,
+            -0.9689, 1.8758, 0.0415,
+            0.0557, -0.2040, 1.0570
+        )
+        var m = matMul3(xyzToSrgb, matMul3(adapt, inv))
+        val diagN = DoubleArray(9)
+        diagN[0] = neutral[0]
+        diagN[4] = neutral[1]
+        diagN[8] = neutral[2]
+        m = matMul3(m, diagN)
+
+        val rs0 = m[0] + m[1] + m[2]
+        val rs1 = m[3] + m[4] + m[5]
+        val rs2 = m[6] + m[7] + m[8]
+        val gray = (rs0 + rs1 + rs2) / 3.0
+        if (gray <= 0.2 || gray > 3.0) return null
+        val lo = minOf(rs0, minOf(rs1, rs2))
+        val hi = maxOf(rs0, maxOf(rs1, rs2))
+        if (lo <= 0.0 || hi / lo > 1.25) return null
+        for (v in m) {
+            if (v.isNaN() || v.isInfinite() || abs(v) > 20.0) return null
+        }
+        return DoubleArray(9) { m[it] / gray }
+    }
+
     /**
      * Applies an EXIF/TIFF orientation value (1-8) to a bitmap with a
      * Matrix rotation / flip. Orientation 1, out-of-range values and
@@ -390,7 +655,12 @@ object DngParser {
      * scope so the caller can honestly fall back to the embedded
      * preview.
      */
-    fun developUncompressed(bytes: ByteArray, info: DngInfo, maxDim: Int = 2048): Bitmap? {
+    fun developUncompressed(
+        bytes: ByteArray,
+        info: DngInfo,
+        maxDim: Int = 2048,
+        useColorMatrix: Boolean = true
+    ): Bitmap? {
         if (!info.isUncompressedRaw) return null
         val bits = info.bitsPerSample
         if (bits != 8 && bits != 10 && bits != 12 && bits != 14 && bits != 16) return null
@@ -591,11 +861,26 @@ object DngParser {
             }
         }
 
+        // Colour conversion (v0.5): combined camera -> sRGB
+        // matrix, applied to the white-balanced linear values
+        // before gamma. Null keeps the pre-v0.5 behaviour.
+        val conv = if (useColorMatrix) colorConversionMatrix(info) else null
         val pixels = IntArray(gw * gh)
         for (i in pixels.indices) {
-            val r = (rawR[i] * gainR).coerceIn(0.0, 1.0)
-            val g = (rawG[i] * gainG).coerceIn(0.0, 1.0)
-            val b = (rawB[i] * gainB).coerceIn(0.0, 1.0)
+            var r = rawR[i] * gainR
+            var g = rawG[i] * gainG
+            var b = rawB[i] * gainB
+            if (conv != null) {
+                val nr = conv[0] * r + conv[1] * g + conv[2] * b
+                val ng = conv[3] * r + conv[4] * g + conv[5] * b
+                val nb = conv[6] * r + conv[7] * g + conv[8] * b
+                r = nr
+                g = ng
+                b = nb
+            }
+            r = r.coerceIn(0.0, 1.0)
+            g = g.coerceIn(0.0, 1.0)
+            b = b.coerceIn(0.0, 1.0)
             val ri = (r.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
             val gi = (g.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
             val bi = (b.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
@@ -626,7 +911,12 @@ object DngParser {
      * OutOfMemoryError on huge images; that is deliberately left to
      * the caller, which falls back to the working-size export.
      */
-    fun developFullResolution(bytes: ByteArray, info: DngInfo, bandRows: Int = 512): Bitmap? {
+    fun developFullResolution(
+        bytes: ByteArray,
+        info: DngInfo,
+        bandRows: Int = 512,
+        useColorMatrix: Boolean = true
+    ): Bitmap? {
         if (!info.isUncompressedRaw) return null
         val bits = info.bitsPerSample
         if (bits != 8 && bits != 10 && bits != 12 && bits != 14 && bits != 16) return null
@@ -721,6 +1011,9 @@ object DngParser {
             gainB = (neutral[1] / neutral[2]).toDouble()
         }
 
+        // Colour conversion (v0.5), same combined matrix as the
+        // working-size developer; null keeps the old behaviour.
+        val conv = if (useColorMatrix) colorConversionMatrix(info) else null
         val rowsPerBand = if (bandRows > 0) bandRows else 512
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val band = IntArray(w * minOf(rowsPerBand, h))
@@ -756,9 +1049,20 @@ object DngParser {
                             }
                         }
                     }
-                    r = (r * gainR).coerceIn(0.0, 1.0)
-                    g = (g * gainG).coerceIn(0.0, 1.0)
-                    b = (b * gainB).coerceIn(0.0, 1.0)
+                    r *= gainR
+                    g *= gainG
+                    b *= gainB
+                    if (conv != null) {
+                        val nr = conv[0] * r + conv[1] * g + conv[2] * b
+                        val ng = conv[3] * r + conv[4] * g + conv[5] * b
+                        val nb = conv[6] * r + conv[7] * g + conv[8] * b
+                        r = nr
+                        g = ng
+                        b = nb
+                    }
+                    r = r.coerceIn(0.0, 1.0)
+                    g = g.coerceIn(0.0, 1.0)
+                    b = b.coerceIn(0.0, 1.0)
                     val ri = (r.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
                     val gi = (g.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
                     val bi = (b.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
