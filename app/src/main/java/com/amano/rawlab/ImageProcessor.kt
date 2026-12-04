@@ -169,6 +169,77 @@ object ImageProcessor {
         return Bitmap.createBitmap(bmp, left, top, right - left, bottom - top)
     }
 
+    /**
+     * Output sharpening for export: a simple unsharp mask
+     * (out = src + amount x (src - 3x3 box blur of src)) applied to
+     * the final-size bitmap. [level] is 0 = none, 1 = weak,
+     * 2 = standard, 3 = strong; level <= 0 returns [src] itself.
+     *
+     * Runs in horizontal bands with a one-row halo read from the
+     * source, so even a full-resolution image only needs one band
+     * buffer on top of the input and output bitmaps. The halo rows
+     * are real source rows, so the blur is seamless across band
+     * boundaries; only the outer image edges clamp.
+     */
+    fun applyOutputSharpening(src: Bitmap, level: Int): Bitmap {
+        if (level <= 0) return src
+        val amount = when (level) {
+            1 -> 0.35
+            2 -> 0.7
+            else -> 1.1
+        }
+        val w = src.width
+        val h = src.height
+        if (w < 3 || h < 3) return src
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val bandRows = 256
+        var y0 = 0
+        while (y0 < h) {
+            val y1 = minOf(y0 + bandRows, h)
+            val bufTop = maxOf(0, y0 - 1)
+            val bufBottom = minOf(h, y1 + 1)
+            val bufH = bufBottom - bufTop
+            val buf = IntArray(w * bufH)
+            src.getPixels(buf, 0, w, 0, bufTop, w, bufH)
+            val bandOut = IntArray(w * (y1 - y0))
+            for (y in y0 until y1) {
+                val centerRow = (y - bufTop) * w
+                for (x in 0 until w) {
+                    var sumR = 0
+                    var sumG = 0
+                    var sumB = 0
+                    for (dy in -1..1) {
+                        val gy = (y + dy).coerceIn(0, h - 1)
+                        val rowOff = (gy - bufTop) * w
+                        for (dx in -1..1) {
+                            val gx = (x + dx).coerceIn(0, w - 1)
+                            val px = buf[rowOff + gx]
+                            sumR += (px shr 16) and 0xFF
+                            sumG += (px shr 8) and 0xFF
+                            sumB += px and 0xFF
+                        }
+                    }
+                    val center = buf[centerRow + x]
+                    val a = (center shr 24) and 0xFF
+                    val cr = (center shr 16) and 0xFF
+                    val cg = (center shr 8) and 0xFF
+                    val cb = center and 0xFF
+                    val nr = (cr + amount * (cr - sumR / 9.0)).roundToInt()
+                        .coerceIn(0, 255)
+                    val ng = (cg + amount * (cg - sumG / 9.0)).roundToInt()
+                        .coerceIn(0, 255)
+                    val nb = (cb + amount * (cb - sumB / 9.0)).roundToInt()
+                        .coerceIn(0, 255)
+                    bandOut[(y - y0) * w + x] =
+                        (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+                }
+            }
+            out.setPixels(bandOut, 0, w, 0, y0, w, y1 - y0)
+            y0 = y1
+        }
+        return out
+    }
+
     /** Returns 3 arrays of 256 bins (R, G, B). */
     fun histogram(src: Bitmap): Array<IntArray> {
         val result = arrayOf(IntArray(256), IntArray(256), IntArray(256))
