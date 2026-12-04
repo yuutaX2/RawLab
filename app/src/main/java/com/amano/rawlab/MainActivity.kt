@@ -27,12 +27,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -63,6 +66,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -808,6 +814,12 @@ private fun RawLabScreen() {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            // Keep the bottom category bar clear of the system
+            // navigation bar. In the legacy (non edge-to-edge)
+            // window mode the decor already consumes these
+            // insets, so this is a no-op there and only takes
+            // effect if the window ever goes edge-to-edge.
+            .windowInsetsPadding(WindowInsets.navigationBars)
             .background(Color(0xFF141518))
     ) {
         Row(
@@ -818,7 +830,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.4.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.4.2", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.weight(1f))
             TextButton(
                 onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) },
@@ -1213,11 +1225,22 @@ private fun RawLabScreen() {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(208.dp)
+                .height(216.dp)
                 .background(Color(0xFF1E2023))
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .padding(horizontal = 12.dp, vertical = 4.dp)
         ) {
+            // The scroll viewport is exactly 4 slider rows tall
+            // (4 x 44.dp = 176.dp) and the hint block below it is
+            // a fixed 32.dp, so a row is never sliced in half at
+            // rest or at the end of the scroll: in v0.4.1 the
+            // 208.dp area with ~52.dp rows left the 4th row
+            // (シャドウ) half hidden behind the category bar.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(176.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
             when (editCategory) {
                 EditCategory.LIGHT -> {
                     EditSlider(
@@ -1286,26 +1309,32 @@ private fun RawLabScreen() {
                     }
                 }
             }
-            Text(
-                text = "ラベルや数値をダブルタップすると、その項目だけ初期値に戻ります",
-                fontSize = 11.sp,
-                color = Color(0xFF9AA0A6),
-                modifier = Modifier.padding(top = 4.dp)
-            )
-            Text(
-                text = "画像を押している間、編集前が表示されます",
-                fontSize = 11.sp,
-                color = Color(0xFF9AA0A6),
-                modifier = Modifier.padding(top = 2.dp)
-            )
+            }
+            Column(modifier = Modifier.height(32.dp)) {
+                Text(
+                    text = "バーをダブルタップすると、その項目だけ初期値に戻ります",
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp,
+                    maxLines = 1,
+                    color = Color(0xFF9AA0A6),
+                    modifier = Modifier.padding(top = 3.dp)
+                )
+                Text(
+                    text = "画像を押している間、編集前が表示されます",
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp,
+                    maxLines = 1,
+                    color = Color(0xFF9AA0A6)
+                )
+            }
         }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
+                .height(56.dp)
                 .background(Color(0xFF191A1C))
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             CategoryBarItem(
@@ -1687,22 +1716,65 @@ private fun EditSlider(
     onReset: () -> Unit = {},
     onChange: (Float) -> Unit
 ) {
-    // Double-tap reset is attached to the label and the value
-    // text only. The slider itself is left alone: a pointerInput
-    // tap detector on (or around) the slider risks fighting its
-    // drag handling, and Material Slider also jumps the thumb to
-    // a tapped position, which would fight the reset.
-    // rememberUpdatedState keeps the handler pointed at the
-    // latest onReset lambda even though pointerInput is keyed
-    // only by the label.
+    // Double-tap reset works on the label / value text (via
+    // detectTapGestures) and, since v0.4.2, on the slider bar
+    // itself. The bar uses an observe-only pointerInput in the
+    // Initial pass: it never consumes an event, so drags reach
+    // the Slider exactly as before. A double tap does make the
+    // thumb jump to the tapped position first (the Slider's own
+    // tap behaviour), but the reset fires on the second tap's
+    // release and writes the default value back immediately
+    // afterwards, so the final value is the default.
+    // rememberUpdatedState keeps both handlers pointed at the
+    // latest onReset lambda even though the pointerInputs are
+    // keyed only by the label.
     val currentOnReset by rememberUpdatedState(onReset)
     val resetTap = Modifier.pointerInput(label) {
         detectTapGestures(onDoubleTap = { currentOnReset() })
     }
+    val sliderResetObserver = Modifier.pointerInput(label) {
+        var lastTapUpMillis = 0L
+        awaitPointerEventScope {
+            while (true) {
+                val downEvent = awaitPointerEvent(PointerEventPass.Initial)
+                val downChange = downEvent.changes.firstOrNull() ?: continue
+                if (!downChange.changedToDownIgnoreConsumed()) continue
+                val downPosition = downChange.position
+                val downTime = downChange.uptimeMillis
+                var upTime = -1L
+                var cancelled = false
+                while (upTime < 0L && !cancelled) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull()
+                    if (change == null) {
+                        cancelled = true
+                    } else if (
+                        (change.position - downPosition).getDistance() >
+                        viewConfiguration.touchSlop
+                    ) {
+                        // Moved too far: this is a drag, not a tap.
+                        cancelled = true
+                    } else if (change.changedToUpIgnoreConsumed()) {
+                        upTime = change.uptimeMillis
+                    }
+                }
+                if (cancelled || upTime < 0L || upTime - downTime > 300L) {
+                    lastTapUpMillis = 0L
+                    continue
+                }
+                if (lastTapUpMillis != 0L && downTime - lastTapUpMillis <= 300L) {
+                    currentOnReset()
+                    lastTapUpMillis = 0L
+                } else {
+                    lastTapUpMillis = upTime
+                }
+            }
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp),
+            .height(44.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
@@ -1730,7 +1802,10 @@ private fun EditSlider(
                 activeTrackColor = Color(0xFF8A8F98),
                 inactiveTrackColor = Color(0xFF3A3D42)
             ),
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .height(44.dp)
+                .then(sliderResetObserver)
         )
         if (dotEnd != null) {
             Spacer(modifier = Modifier.width(5.dp))
@@ -1776,7 +1851,7 @@ private fun CategoryBarItem(
                 RoundedCornerShape(12.dp)
             )
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 6.dp)
+            .padding(horizontal = 14.dp, vertical = 2.dp)
     ) {
         Canvas(modifier = Modifier.size(24.dp)) {
             drawIcon(tint)
