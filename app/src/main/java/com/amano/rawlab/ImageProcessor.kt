@@ -1,34 +1,72 @@
 package com.amano.rawlab
 
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * Pixel-level edit application for the (already downscaled) working
  * bitmap, plus RGB histogram computation. Runs on a background thread
  * from the UI layer; all functions here are pure bitmap-in/bitmap-out.
+ *
+ * apply() order:
+ * 1. Geometry: rotation, then cropping (crop coordinates are in the
+ *    post-rotation space).
+ * 2. Pixel edits in LINEAR space: each sRGB value is linearized with
+ *    a 2.2 power, white balance (temperature / tint) is applied
+ *    first, then exposure, whites/blacks levels, shadows/highlights,
+ *    contrast and saturation/vibrance, and the result is encoded
+ *    back with the inverse gamma. Working in linear space makes the
+ *    white-balance gains and the exposure multiplier behave the way
+ *    they do in a real RAW developer.
+ * When every pixel slider is neutral, apply() returns the geometry
+ * result untouched, so a default EditParams is a bit-exact no-op.
  */
 object ImageProcessor {
 
     fun apply(src: Bitmap, p: EditParams): Bitmap {
-        if (p.isDefault()) return src
-        val w = src.width
-        val h = src.height
+        val geo = applyGeometry(src, p)
+        if (p.hasNoPixelEdits()) return geo
+        val w = geo.width
+        val h = geo.height
         val pixels = IntArray(w * h)
-        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        geo.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        // Linearization LUT: sRGB byte -> linear value.
+        val linearLut = FloatArray(256) { i ->
+            (i / 255.0).pow(2.2).toFloat()
+        }
+        // Gamma-encode LUT: linear value -> sRGB byte, 4096 steps.
+        val encodeLut = IntArray(4096) { i ->
+            ((i / 4095.0).pow(1.0 / 2.2) * 255.0).roundToInt().coerceIn(0, 255)
+        }
+        fun encode(v: Double): Int {
+            val idx = (v.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
+            return encodeLut[idx]
+        }
 
         val exposureMul = 2.0.pow(p.exposure.toDouble())
         val contrastFactor = 1.0 + p.contrast / 100.0 * 0.7
-        // White / black point mapping for the whites and blacks sliders.
-        val blackPoint = -p.blacks / 100.0 * 0.15
-        var whitePoint = 1.0 - p.whites / 100.0 * 0.25
+        // Contrast pivot in linear space: middle gray (~0.18).
+        val contrastPivot = 0.18
+        // White / black point mapping for the whites and blacks
+        // sliders, scaled for linear values (a linear-space range
+        // needs smaller offsets than the old gamma-space mapping).
+        val blackPoint = -p.blacks / 100.0 * 0.05
+        var whitePoint = 1.0 - p.whites / 100.0 * 0.30
         if (whitePoint < blackPoint + 0.1) whitePoint = blackPoint + 0.1
         val levelRange = whitePoint - blackPoint
-        // Temperature: warm shifts red up / blue down. Tint: magenta/green.
-        val tempR = 1.0 + p.temperature / 100.0 * 0.25
-        val tempB = 1.0 - p.temperature / 100.0 * 0.25
-        val tintG = 1.0 - p.tint / 100.0 * 0.15
-        val tintRB = 1.0 + p.tint / 100.0 * 0.08
+        // White balance gains, exponential so the slider feels even
+        // across its range. Temperature +100 gives roughly
+        // R x1.6 / B x0.55; -100 gives the inverse direction.
+        val tempT = p.temperature / 100.0
+        val tempR = 1.6.pow(tempT)
+        val tempB = 0.55.pow(tempT)
+        // Tint: positive adds magenta (green down, red/blue up).
+        val tintT = p.tint / 100.0
+        val tintG = 0.72.pow(tintT)
+        val tintRB = 1.18.pow(tintT)
         val satBase = p.saturation / 100.0
         val vibBase = p.vibrance / 100.0
         val shadowAmt = p.shadows / 100.0 * 0.35
@@ -37,16 +75,17 @@ object ImageProcessor {
         for (i in pixels.indices) {
             val px = pixels[i]
             val a = (px shr 24) and 0xFF
-            var r = ((px shr 16) and 0xFF) / 255.0
-            var g = ((px shr 8) and 0xFF) / 255.0
-            var b = (px and 0xFF) / 255.0
+            // Linearize.
+            var r = linearLut[(px shr 16) and 0xFF].toDouble()
+            var g = linearLut[(px shr 8) and 0xFF].toDouble()
+            var b = linearLut[px and 0xFF].toDouble()
 
-            // White balance.
+            // White balance (temperature / tint) in linear space.
             r *= tempR * tintRB
             g *= tintG
             b *= tempB * tintRB
 
-            // Exposure.
+            // Exposure: a plain multiplier, natural in linear space.
             r *= exposureMul
             g *= exposureMul
             b *= exposureMul
@@ -58,18 +97,21 @@ object ImageProcessor {
 
             // Shadows / highlights, weighted by luminance.
             val lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            val shadowW = (1.0 - lum0.coerceIn(0.0, 1.0))
-            val shadowW2 = shadowW * shadowW
             val lumC = lum0.coerceIn(0.0, 1.0)
+            val shadowW = 1.0 - lumC
+            val shadowW2 = shadowW * shadowW
             val highlightW2 = lumC * lumC
-            r += shadowAmt * shadowW2 * (1.0 - r) * 0.6 + highlightAmt * highlightW2 * r * 0.6
-            g += shadowAmt * shadowW2 * (1.0 - g) * 0.6 + highlightAmt * highlightW2 * g * 0.6
-            b += shadowAmt * shadowW2 * (1.0 - b) * 0.6 + highlightAmt * highlightW2 * b * 0.6
+            r += shadowAmt * shadowW2 * (1.0 - r.coerceIn(0.0, 1.0)) * 0.6 +
+                highlightAmt * highlightW2 * r.coerceIn(0.0, 1.0) * 0.6
+            g += shadowAmt * shadowW2 * (1.0 - g.coerceIn(0.0, 1.0)) * 0.6 +
+                highlightAmt * highlightW2 * g.coerceIn(0.0, 1.0) * 0.6
+            b += shadowAmt * shadowW2 * (1.0 - b.coerceIn(0.0, 1.0)) * 0.6 +
+                highlightAmt * highlightW2 * b.coerceIn(0.0, 1.0) * 0.6
 
-            // Contrast around middle gray.
-            r = (r - 0.5) * contrastFactor + 0.5
-            g = (g - 0.5) * contrastFactor + 0.5
-            b = (b - 0.5) * contrastFactor + 0.5
+            // Contrast around linear middle gray.
+            r = (r - contrastPivot) * contrastFactor + contrastPivot
+            g = (g - contrastPivot) * contrastFactor + contrastPivot
+            b = (b - contrastPivot) * contrastFactor + contrastPivot
 
             // Saturation and vibrance (vibrance spares already-saturated pixels).
             val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
@@ -81,14 +123,50 @@ object ImageProcessor {
             g = lum + (g - lum) * amount
             b = lum + (b - lum) * amount
 
-            val ri = (r.coerceIn(0.0, 1.0) * 255.0).toInt()
-            val gi = (g.coerceIn(0.0, 1.0) * 255.0).toInt()
-            val bi = (b.coerceIn(0.0, 1.0) * 255.0).toInt()
-            pixels[i] = (a shl 24) or (ri shl 16) or (gi shl 8) or bi
+            pixels[i] = (a shl 24) or (encode(r) shl 16) or
+                (encode(g) shl 8) or encode(b)
         }
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
+    }
+
+    /**
+     * Rotation first, then cropping, using the normalized crop
+     * coordinates from [p]. Returns [src] itself when neither
+     * applies, so the default case stays a bit-exact no-op.
+     */
+    private fun applyGeometry(src: Bitmap, p: EditParams): Bitmap {
+        var bmp = src
+        val rotation = ((p.rotation % 360) + 360) % 360
+        if (rotation != 0) {
+            val matrix = Matrix()
+            matrix.postRotate(rotation.toFloat())
+            val rotated = Bitmap.createBitmap(
+                src, 0, 0, src.width, src.height, matrix, true
+            )
+            bmp = rotated
+        }
+        val cl = p.cropLeft.coerceIn(0f, 1f)
+        val ct = p.cropTop.coerceIn(0f, 1f)
+        val cr = p.cropRight.coerceIn(0f, 1f)
+        val cb = p.cropBottom.coerceIn(0f, 1f)
+        if (cl <= 0f && ct <= 0f && cr >= 1f && cb >= 1f) return bmp
+        val w = bmp.width
+        val h = bmp.height
+        var left = (cl * w).roundToInt().coerceIn(0, w - 1)
+        var top = (ct * h).roundToInt().coerceIn(0, h - 1)
+        var right = (cr * w).roundToInt().coerceIn(left + 1, w)
+        var bottom = (cb * h).roundToInt().coerceIn(top + 1, h)
+        if (right <= left) {
+            left = 0
+            right = w
+        }
+        if (bottom <= top) {
+            top = 0
+            bottom = h
+        }
+        return Bitmap.createBitmap(bmp, left, top, right - left, bottom - top)
     }
 
     /** Returns 3 arrays of 256 bins (R, G, B). */
