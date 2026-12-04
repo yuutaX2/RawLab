@@ -1,5 +1,6 @@
 package com.amano.rawlab
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -30,6 +31,23 @@ data class EditParams(
     val curveLights: Float = 0f,
     val curveDarks: Float = 0f,
     val curveShadows: Float = 0f,
+    // HSL colour mixer (v0.6): 8 hue bands (red, orange, yellow,
+    // green, aqua, blue, purple, magenta) x hue / saturation /
+    // luminance adjustments, each -100..+100, 0 is neutral. The
+    // lists always hold 8 entries; index order matches the band
+    // center hues in ImageProcessor (0/30/60/120/180/240/285/330).
+    val hslHue: List<Float> = List(8) { 0f },
+    val hslSat: List<Float> = List(8) { 0f },
+    val hslLum: List<Float> = List(8) { 0f },
+    // Colour grading (v0.6): one hue (0..360 degrees) and one
+    // saturation (0..100) per tonal range. A saturation of 0
+    // disables that range, whatever its hue says.
+    val gradeShadowHue: Float = 0f,
+    val gradeShadowSat: Float = 0f,
+    val gradeMidHue: Float = 0f,
+    val gradeMidSat: Float = 0f,
+    val gradeHighHue: Float = 0f,
+    val gradeHighSat: Float = 0f,
     val cropLeft: Float = 0f,
     val cropTop: Float = 0f,
     val cropRight: Float = 1f,
@@ -45,13 +63,66 @@ data class EditParams(
             temperature == 0f && tint == 0f && saturation == 0f &&
             vibrance == 0f &&
             curveHighlights == 0f && curveLights == 0f &&
-            curveDarks == 0f && curveShadows == 0f
+            curveDarks == 0f && curveShadows == 0f &&
+            hasNoHslEdits() && hasNoGradingEdits()
     }
 
     /** True when all four parametric tone curve sliders are 0. */
     fun hasNoCurveEdits(): Boolean {
         return curveHighlights == 0f && curveLights == 0f &&
             curveDarks == 0f && curveShadows == 0f
+    }
+
+    /** True when all 24 HSL mixer values are 0. */
+    fun hasNoHslEdits(): Boolean {
+        return hslHue.all { it == 0f } && hslSat.all { it == 0f } &&
+            hslLum.all { it == 0f }
+    }
+
+    /**
+     * True when colour grading cannot change anything. Only the
+     * saturations matter: a range with saturation 0 is a no-op
+     * whatever hue is stored for it.
+     */
+    fun hasNoGradingEdits(): Boolean {
+        return gradeShadowSat == 0f && gradeMidSat == 0f &&
+            gradeHighSat == 0f
+    }
+
+    /** Copy with one HSL hue-mixer value replaced (v0.6). */
+    fun withHslHue(index: Int, value: Float): EditParams =
+        copy(hslHue = replacedBand(hslHue, index, value))
+
+    /** Copy with one HSL saturation-mixer value replaced (v0.6). */
+    fun withHslSat(index: Int, value: Float): EditParams =
+        copy(hslSat = replacedBand(hslSat, index, value))
+
+    /** Copy with one HSL luminance-mixer value replaced (v0.6). */
+    fun withHslLum(index: Int, value: Float): EditParams =
+        copy(hslLum = replacedBand(hslLum, index, value))
+
+    /** Serializes one HSL band list as a JSON array of 8 numbers. */
+    private fun bandArray(list: List<Float>): JSONArray {
+        val arr = JSONArray()
+        for (i in 0 until 8) {
+            arr.put(list.getOrElse(i) { 0f }.toDouble())
+        }
+        return arr
+    }
+
+    /**
+     * Returns an 8-entry band list with [index] replaced by
+     * [value]; missing entries of a short stored list read as 0,
+     * so the result always has exactly 8 entries.
+     */
+    private fun replacedBand(
+        list: List<Float>,
+        index: Int,
+        value: Float
+    ): List<Float> {
+        return List(8) { i ->
+            if (i == index) value else list.getOrElse(i) { 0f }
+        }
     }
 
     fun toJson(): String {
@@ -70,6 +141,17 @@ data class EditParams(
         o.put("curveLights", curveLights.toDouble())
         o.put("curveDarks", curveDarks.toDouble())
         o.put("curveShadows", curveShadows.toDouble())
+        // HSL mixer (v0.6): one JSON array of 8 numbers per kind.
+        o.put("hslHue", bandArray(hslHue))
+        o.put("hslSat", bandArray(hslSat))
+        o.put("hslLum", bandArray(hslLum))
+        // Colour grading (v0.6).
+        o.put("gradeShadowHue", gradeShadowHue.toDouble())
+        o.put("gradeShadowSat", gradeShadowSat.toDouble())
+        o.put("gradeMidHue", gradeMidHue.toDouble())
+        o.put("gradeMidSat", gradeMidSat.toDouble())
+        o.put("gradeHighHue", gradeHighHue.toDouble())
+        o.put("gradeHighSat", gradeHighSat.toDouble())
         o.put("cropLeft", cropLeft.toDouble())
         o.put("cropTop", cropTop.toDouble())
         o.put("cropRight", cropRight.toDouble())
@@ -79,6 +161,20 @@ data class EditParams(
     }
 
     companion object {
+        /**
+         * Reads one HSL band array (v0.6). Anything that is not a
+         * JSON array reads as all zeros; entries past the stored
+         * length default to 0 and every entry is clamped to the
+         * slider range, so a damaged saved value can never break
+         * the 8-entry shape the rest of the app relies on.
+         */
+        private fun readBandArray(o: JSONObject, key: String): List<Float> {
+            val arr = o.optJSONArray(key) ?: return List(8) { 0f }
+            return List(8) { i ->
+                arr.optDouble(i, 0.0).toFloat().coerceIn(-100f, 100f)
+            }
+        }
+
         fun fromJson(text: String?): EditParams {
             if (text.isNullOrEmpty()) return EditParams()
             return try {
@@ -112,6 +208,26 @@ data class EditParams(
                         .toFloat().coerceIn(-100f, 100f),
                     curveShadows = o.optDouble("curveShadows", 0.0)
                         .toFloat().coerceIn(-100f, 100f),
+                    // HSL mixer and grading keys were added in
+                    // v0.6; older saved JSON has none of them, so
+                    // every read defaults to neutral. Broken band
+                    // arrays (missing, wrong type, short) fall
+                    // back per entry instead of failing the load.
+                    hslHue = readBandArray(o, "hslHue"),
+                    hslSat = readBandArray(o, "hslSat"),
+                    hslLum = readBandArray(o, "hslLum"),
+                    gradeShadowHue = o.optDouble("gradeShadowHue", 0.0)
+                        .toFloat().coerceIn(0f, 360f),
+                    gradeShadowSat = o.optDouble("gradeShadowSat", 0.0)
+                        .toFloat().coerceIn(0f, 100f),
+                    gradeMidHue = o.optDouble("gradeMidHue", 0.0)
+                        .toFloat().coerceIn(0f, 360f),
+                    gradeMidSat = o.optDouble("gradeMidSat", 0.0)
+                        .toFloat().coerceIn(0f, 100f),
+                    gradeHighHue = o.optDouble("gradeHighHue", 0.0)
+                        .toFloat().coerceIn(0f, 360f),
+                    gradeHighSat = o.optDouble("gradeHighSat", 0.0)
+                        .toFloat().coerceIn(0f, 100f),
                     cropLeft = if (cr - cl >= 0.01f) cl else 0f,
                     cropTop = if (cb - ct >= 0.01f) ct else 0f,
                     cropRight = if (cr - cl >= 0.01f) cr else 1f,
