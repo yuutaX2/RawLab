@@ -29,6 +29,9 @@ import kotlin.math.roundToInt
  *    hue / saturation / luminance) and colour grading (a hue tint
  *    per tonal range). Both are skipped entirely when neutral, so
  *    the step-2 result is passed through bit-exact in that case.
+ * 4. Manual vignette correction (v0.7): a radial gain in gamma
+ *    space, 1 at the image center and up to 1 +/- 0.75 at the
+ *    corners for a +/-100 slider, applied as the very last step.
  * When every pixel slider is neutral, apply() returns the geometry
  * result untouched, so a default EditParams is a bit-exact no-op.
  */
@@ -111,6 +114,37 @@ object ImageProcessor {
             p.gradeMidSat.toDouble(),
             p.gradeHighSat.toDouble()
         )
+        // Manual vignette correction (v0.7): radial gain in
+        // gamma space, factor = 1 + amt * (dx^2 + dy^2) / 2 with
+        // dx / dy the -1..+1 position across the image, so the
+        // center is exactly 1 and the corners reach 1 +/- 0.75
+        // at a +/-100 slider. The squared terms are separable,
+        // so one array per axis is enough. Skipped at 0.
+        val vignetteActive = p.vignette != 0f
+        val vignetteAmt = p.vignette / 100.0 * 0.75
+        val vigColTerm = if (vignetteActive) {
+            DoubleArray(w) { x ->
+                val dx = (x + 0.5) / w * 2.0 - 1.0
+                dx * dx
+            }
+        } else {
+            null
+        }
+        val vigRowTerm = if (vignetteActive) {
+            DoubleArray(h) { y ->
+                val dy = (y + 0.5) / h * 2.0 - 1.0
+                dy * dy
+            }
+        } else {
+            null
+        }
+        fun vignetteFactor(index: Int): Double {
+            val ct = vigColTerm ?: return 1.0
+            val rt = vigRowTerm ?: return 1.0
+            val pxX = index % w
+            val pxY = index / w
+            return 1.0 + vignetteAmt * (ct[pxX] + rt[pxY]) * 0.5
+        }
 
         for (i in pixels.indices) {
             val px = pixels[i]
@@ -178,8 +212,18 @@ object ImageProcessor {
             b = lum + (b - lum) * amount
 
             if (!hslActive && !gradingActive) {
-                pixels[i] = (a shl 24) or (encode(r) shl 16) or
-                    (encode(g) shl 8) or encode(b)
+                if (vignetteActive) {
+                    val vf = vignetteFactor(i)
+                    pixels[i] = (a shl 24) or
+                        ((encode(r) * vf).roundToInt()
+                            .coerceIn(0, 255) shl 16) or
+                        ((encode(g) * vf).roundToInt()
+                            .coerceIn(0, 255) shl 8) or
+                        (encode(b) * vf).roundToInt().coerceIn(0, 255)
+                } else {
+                    pixels[i] = (a shl 24) or (encode(r) shl 16) or
+                        (encode(g) shl 8) or encode(b)
+                }
             } else {
                 // HSL mixer and colour grading (v0.6) work on the
                 // gamma-encoded values, i.e. exactly the bytes
@@ -279,6 +323,14 @@ object ImageProcessor {
                     gr = hueChannel(p2, q, hn + 1.0 / 3.0)
                     gg = hueChannel(p2, q, hn)
                     gb = hueChannel(p2, q, hn - 1.0 / 3.0)
+                }
+                // Manual vignette (v0.7) is the last step, so
+                // it scales the mixer's / grading's output too.
+                if (vignetteActive) {
+                    val vf = vignetteFactor(i)
+                    gr *= vf
+                    gg *= vf
+                    gb *= vf
                 }
                 pixels[i] = (a shl 24) or
                     ((gr * 255.0).roundToInt().coerceIn(0, 255) shl 16) or
