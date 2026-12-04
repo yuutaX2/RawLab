@@ -605,4 +605,169 @@ object DngParser {
         bmp.setPixels(pixels, 0, gw, 0, 0, gw, gh)
         return bmp
     }
+
+    /**
+     * Full-resolution development for export, done in horizontal
+     * bands of [bandRows] rows so the only large allocations are the
+     * output Bitmap itself and one band buffer (bandRows x width
+     * ints). Unlike developUncompressed at stride 1, this never
+     * builds full-size per-channel Double arrays.
+     *
+     * The bilinear demosaic reads its neighbours straight from the
+     * RAW samples (sampleAt), not from neighbouring output pixels,
+     * so a band needs no halo rows: rows at a band edge interpolate
+     * from the same source samples they would use in a single-pass
+     * development, and band boundaries are seamless.
+     *
+     * Returns the bitmap in sensor orientation; the caller applies
+     * the Orientation tag with applyOrientation, exactly as with
+     * developUncompressed. Returns null for anything outside the
+     * supported scope. Bitmap.createBitmap can throw
+     * OutOfMemoryError on huge images; that is deliberately left to
+     * the caller, which falls back to the working-size export.
+     */
+    fun developFullResolution(bytes: ByteArray, info: DngInfo, bandRows: Int = 512): Bitmap? {
+        if (!info.isUncompressedRaw) return null
+        val bits = info.bitsPerSample
+        if (bits != 8 && bits != 10 && bits != 12 && bits != 14 && bits != 16) return null
+        val w = info.width
+        val h = info.height
+        if (w < 2 || h < 2) return null
+        val little = bytes[0] == 'I'.code.toByte()
+        val reader = TiffReader(bytes, little)
+        val rps = if (info.rowsPerStrip > 0) info.rowsPerStrip else h
+
+        fun sampleAt(x: Int, y: Int): Double {
+            val cx = x.coerceIn(0, w - 1)
+            val cy = y.coerceIn(0, h - 1)
+            val stripIndex = cy / rps
+            if (stripIndex < 0 || stripIndex >= info.stripOffsets.size) return 0.0
+            val stripStart = info.stripOffsets[stripIndex]
+            val indexInStrip = (cy - stripIndex * rps).toLong() * w + cx
+            return when (bits) {
+                8 -> reader.u8((stripStart + indexInStrip).toInt()).toDouble()
+                16 -> reader.u16((stripStart + indexInStrip * 2).toInt()).toDouble()
+                else -> {
+                    // Packed bits, most significant bit first within each byte.
+                    val bitPos = indexInStrip * bits
+                    val bytePos = stripStart + bitPos / 8
+                    val shiftIn = (bitPos % 8).toInt()
+                    var acc = 0L
+                    var read = 0
+                    var byteIndex = bytePos.toInt()
+                    var bitOffset = shiftIn
+                    while (read < bits) {
+                        val b = reader.u8(byteIndex).toLong()
+                        val take = minOf(8 - bitOffset, bits - read)
+                        val chunk = (b shr (8 - bitOffset - take)) and ((1L shl take) - 1)
+                        acc = (acc shl take) or chunk
+                        read += take
+                        byteIndex++
+                        bitOffset = 0
+                    }
+                    acc.toDouble()
+                }
+            }
+        }
+
+        val pattern = if (info.cfaPattern.size >= 4) info.cfaPattern else intArrayOf(0, 1, 1, 2)
+        fun patternAt(x: Int, y: Int): Int {
+            val px = ((x % 2) + 2) % 2
+            val py = ((y % 2) + 2) % 2
+            return pattern[py * 2 + px]
+        }
+
+        val black = info.blackLevel.toDouble()
+        var white = info.whiteLevel.toDouble()
+        if (white <= black) white = ((1 shl bits) - 1).toDouble()
+        val range = white - black
+
+        fun normAt(x: Int, y: Int): Double {
+            val v = sampleAt(x, y)
+            return ((v - black) / range).coerceIn(0.0, 1.0)
+        }
+
+        // Average of the neighbours of (x, y) whose CFA channel is
+        // [channel]; cross neighbours when [diagonal] is false,
+        // diagonal neighbours when true. Out-of-image neighbours are
+        // skipped, mirroring the stride-1 path of
+        // developUncompressed.
+        fun avgChannel(x: Int, y: Int, channel: Int, diagonal: Boolean): Double {
+            var sum = 0.0
+            var n = 0
+            val offsets = if (diagonal) {
+                arrayOf(intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1))
+            } else {
+                arrayOf(intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1))
+            }
+            for (o in offsets) {
+                val nx = x + o[0]
+                val ny = y + o[1]
+                if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue
+                if (patternAt(nx, ny) != channel) continue
+                sum += normAt(nx, ny)
+                n++
+            }
+            return if (n == 0) normAt(x, y) else sum / n
+        }
+
+        val neutral = info.asShotNeutral
+        var gainR = 1.0
+        var gainG = 1.0
+        var gainB = 1.0
+        if (neutral != null && neutral[0] > 0f && neutral[1] > 0f && neutral[2] > 0f) {
+            gainR = (neutral[1] / neutral[0]).toDouble()
+            gainG = 1.0
+            gainB = (neutral[1] / neutral[2]).toDouble()
+        }
+
+        val rowsPerBand = if (bandRows > 0) bandRows else 512
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val band = IntArray(w * minOf(rowsPerBand, h))
+        var y0 = 0
+        while (y0 < h) {
+            val bandH = minOf(rowsPerBand, h - y0)
+            for (yy in 0 until bandH) {
+                val y = y0 + yy
+                for (x in 0 until w) {
+                    val c = patternAt(x, y)
+                    val v = normAt(x, y)
+                    var r = 0.0
+                    var g = 0.0
+                    var b = 0.0
+                    when (c) {
+                        0 -> {
+                            r = v
+                            g = avgChannel(x, y, 1, false)
+                            b = avgChannel(x, y, 2, true)
+                        }
+                        2 -> {
+                            b = v
+                            g = avgChannel(x, y, 1, false)
+                            r = avgChannel(x, y, 0, true)
+                        }
+                        else -> {
+                            g = v
+                            r = avgChannel(x, y, 0, false)
+                            b = avgChannel(x, y, 2, false)
+                            if (r == v && b == v) {
+                                r = avgChannel(x, y, 0, true)
+                                b = avgChannel(x, y, 2, true)
+                            }
+                        }
+                    }
+                    r = (r * gainR).coerceIn(0.0, 1.0)
+                    g = (g * gainG).coerceIn(0.0, 1.0)
+                    b = (b * gainB).coerceIn(0.0, 1.0)
+                    val ri = (r.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
+                    val gi = (g.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
+                    val bi = (b.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
+                    band[yy * w + x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+                }
+            }
+            bmp.setPixels(band, 0, w, 0, y0, w, bandH)
+            y0 += bandH
+        }
+        return bmp
+    }
 }
