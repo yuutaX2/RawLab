@@ -47,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -176,9 +177,9 @@ private enum class CropDrag { NONE, MOVE, TL, TR, BL, BR }
 /**
  * Slider categories shown in the bottom tool bar (v0.4.1).
  * "自動" and "切り抜き" in the bar are actions, not categories,
- * so they are not part of this enum.
+ * so they are not part of this enum. CURVE was added in v0.5.
  */
-private enum class EditCategory { LIGHT, COLOR }
+private enum class EditCategory { LIGHT, COLOR, CURVE }
 
 /**
  * Moves one corner of [r] by (dnx, dny) in normalized coordinates,
@@ -314,6 +315,23 @@ private fun storeParams(context: Context, uriString: String, params: EditParams)
     prefs.edit().putString(prefsKey(uriString), params.toJson()).apply()
 }
 
+/**
+ * Per-photo colour matrix preference (v0.5), stored next to the
+ * edit params but NOT inside EditParams: it is a development
+ * setting, not a pixel edit, and flipping it re-develops the
+ * base image from the RAW data instead of re-running
+ * ImageProcessor.apply. Default is ON.
+ */
+private fun loadStoredColorMatrix(context: Context, uriString: String): Boolean {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getBoolean(prefsKey(uriString) + "_cm", true)
+}
+
+private fun storeColorMatrix(context: Context, uriString: String, enabled: Boolean) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit().putBoolean(prefsKey(uriString) + "_cm", enabled).apply()
+}
+
 private fun queryDisplayName(context: Context, uri: Uri): String {
     var name = "photo"
     try {
@@ -339,7 +357,11 @@ private fun orientedSize(width: Int, height: Int, orientation: Int): Pair<Int, I
     return if (orientation in 5..8) Pair(height, width) else Pair(width, height)
 }
 
-private fun loadImage(context: Context, uri: Uri): LoadedImage? {
+private fun loadImage(
+    context: Context,
+    uri: Uri,
+    useColorMatrix: Boolean = true
+): LoadedImage? {
     val bytes = try {
         context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
     } catch (e: Exception) {
@@ -365,7 +387,9 @@ private fun loadImage(context: Context, uri: Uri): LoadedImage? {
             }
             if (info.isUncompressedRaw) {
                 val developed = try {
-                    DngParser.developUncompressed(bytes, info, WORK_MAX_DIM)
+                    DngParser.developUncompressed(
+                        bytes, info, WORK_MAX_DIM, useColorMatrix
+                    )
                 } catch (e: Exception) {
                     null
                 }
@@ -501,13 +525,16 @@ private fun buildExportBitmap(
     loaded: LoadedImage,
     params: EditParams,
     settings: ExportSettings,
-    workingEdited: Bitmap?
+    workingEdited: Bitmap?,
+    useColorMatrix: Boolean = true
 ): BuiltExport {
     try {
         var full: Bitmap? = null
         val info = loaded.dngInfo
         if (info != null && info.isUncompressedRaw) {
-            val developed = DngParser.developFullResolution(loaded.bytes, info)
+            val developed = DngParser.developFullResolution(
+                loaded.bytes, info, useColorMatrix = useColorMatrix
+            )
             if (developed != null) {
                 full = DngParser.applyOrientation(developed, info.orientation)
             }
@@ -689,6 +716,9 @@ private fun RawLabScreen() {
     // Bottom tool bar category (v0.4.1): only the selected
     // category's sliders are shown above the bar.
     var editCategory by remember { mutableStateOf(EditCategory.LIGHT) }
+    // Colour matrix conversion for DNG development (v0.5),
+    // stored per photo; flipping it re-develops the base image.
+    var useColorMatrix by remember { mutableStateOf(true) }
     // Export dialog: settings are persisted, the dialog is shown
     // first and the actual export runs only after "書き出す".
     var exportSettings by remember { mutableStateOf(loadExportSettings(context)) }
@@ -718,7 +748,11 @@ private fun RawLabScreen() {
         loading = true
         status = "読み込み中..."
         params = loadStoredParams(context, uri.toString())
-        val result = withContext(Dispatchers.IO) { loadImage(context, uri) }
+        val cmSetting = loadStoredColorMatrix(context, uri.toString())
+        useColorMatrix = cmSetting
+        val result = withContext(Dispatchers.IO) {
+            loadImage(context, uri, cmSetting)
+        }
         loaded = result
         edited = result?.base
         loading = false
@@ -830,7 +864,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.4.2", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.5", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.weight(1f))
             TextButton(
                 onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) },
@@ -1307,6 +1341,121 @@ private fun RawLabScreen() {
                     ) {
                         params = params.copy(vibrance = it)
                     }
+                    // Colour matrix conversion (v0.5). This is a
+                    // development setting, not a pixel edit: the
+                    // switch is only live for a DNG that was
+                    // developed from RAW data, and flipping it
+                    // re-develops the base image from the original
+                    // bytes with the new setting.
+                    val cmLoaded = loaded
+                    val cmAvailable = cmLoaded != null &&
+                        cmLoaded.dngInfo?.isUncompressedRaw == true &&
+                        !cmLoaded.previewMode
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "カラーマトリクス",
+                            fontSize = 13.sp,
+                            color = Color(0xFFE8EAED),
+                            modifier = Modifier.width(92.dp)
+                        )
+                        Switch(
+                            checked = useColorMatrix,
+                            enabled = cmAvailable,
+                            onCheckedChange = { checked ->
+                                useColorMatrix = checked
+                                currentUri?.let {
+                                    storeColorMatrix(
+                                        context, it.toString(), checked
+                                    )
+                                }
+                                val ld = loaded
+                                val info = ld?.dngInfo
+                                if (ld != null && info != null &&
+                                    info.isUncompressedRaw && !ld.previewMode
+                                ) {
+                                    scope.launch {
+                                        status = "再現像中..."
+                                        val newBase =
+                                            withContext(Dispatchers.Default) {
+                                                try {
+                                                    val dev = DngParser
+                                                        .developUncompressed(
+                                                            ld.bytes, info,
+                                                            WORK_MAX_DIM, checked
+                                                        )
+                                                    if (dev != null) {
+                                                        DngParser.applyOrientation(
+                                                            dev, info.orientation
+                                                        )
+                                                    } else {
+                                                        null
+                                                    }
+                                                } catch (e: Exception) {
+                                                    null
+                                                }
+                                            }
+                                        if (newBase != null) {
+                                            loaded = ld.copy(base = newBase)
+                                            status = if (checked) {
+                                                "カラーマトリクス変換ONで再現像しました"
+                                            } else {
+                                                "カラーマトリクス変換OFFで再現像しました"
+                                            }
+                                        } else {
+                                            status = "再現像に失敗しました"
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (useColorMatrix) "ON" else "OFF",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                    }
+                    if (cmLoaded != null && !cmAvailable) {
+                        Text(
+                            text = "カラーマトリクス変換はDNGのRAW現像時のみ有効です" +
+                                "（プレビュー表示・JPEG/PNGでは使えません）",
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = Color(0xFF9AA0A6),
+                            modifier = Modifier.padding(vertical = 2.dp)
+                        )
+                    }
+                }
+                EditCategory.CURVE -> {
+                    EditSlider(
+                        "ハイライト", params.curveHighlights, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(curveHighlights = 0f) }
+                    ) {
+                        params = params.copy(curveHighlights = it)
+                    }
+                    EditSlider(
+                        "ライト", params.curveLights, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(curveLights = 0f) }
+                    ) {
+                        params = params.copy(curveLights = it)
+                    }
+                    EditSlider(
+                        "ダーク", params.curveDarks, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(curveDarks = 0f) }
+                    ) {
+                        params = params.copy(curveDarks = it)
+                    }
+                    EditSlider(
+                        "シャドウ", params.curveShadows, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(curveShadows = 0f) }
+                    ) {
+                        params = params.copy(curveShadows = it)
+                    }
                 }
             }
             }
@@ -1432,6 +1581,31 @@ private fun RawLabScreen() {
                     color = tint, radius = rad,
                     center = Offset(size.width * 0.5f, size.height * 0.62f),
                     style = stroke
+                )
+            }
+            CategoryBarItem(
+                label = "カーブ",
+                selected = editCategory == EditCategory.CURVE,
+                onClick = { editCategory = EditCategory.CURVE }
+            ) { tint ->
+                // Tone curve glyph: a faint diagonal reference
+                // line with an S-curve over it.
+                drawLine(
+                    color = tint.copy(alpha = 0.45f),
+                    start = Offset(size.width * 0.14f, size.height * 0.86f),
+                    end = Offset(size.width * 0.86f, size.height * 0.14f),
+                    strokeWidth = 1.2.dp.toPx()
+                )
+                val path = Path()
+                path.moveTo(size.width * 0.14f, size.height * 0.86f)
+                path.cubicTo(
+                    size.width * 0.45f, size.height * 0.86f,
+                    size.width * 0.55f, size.height * 0.14f,
+                    size.width * 0.86f, size.height * 0.14f
+                )
+                drawPath(
+                    path, color = tint,
+                    style = Stroke(width = 1.8.dp.toPx())
                 )
             }
             CategoryBarItem(
@@ -1607,12 +1781,14 @@ private fun RawLabScreen() {
                                 val settingsSnapshot = exportSettings
                                 val paramsSnapshot = params
                                 val workingSnapshot = edited
+                                val colorMatrixSnapshot = useColorMatrix
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
                                         try {
                                             val built = buildExportBitmap(
                                                 ld, paramsSnapshot,
-                                                settingsSnapshot, workingSnapshot
+                                                settingsSnapshot, workingSnapshot,
+                                                colorMatrixSnapshot
                                             )
                                             val ok = exportImage(
                                                 context, built.bitmap,
