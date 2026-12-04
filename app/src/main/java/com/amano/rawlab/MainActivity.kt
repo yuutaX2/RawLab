@@ -18,7 +18,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -27,8 +30,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -51,10 +57,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.ByteArrayInputStream
@@ -72,6 +81,113 @@ private data class LoadedImage(
     val previewMode: Boolean,
     val infoText: String
 )
+
+/** Normalized crop rectangle (0..1) in post-rotation image space. */
+private data class CropRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+) {
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+}
+
+private enum class CropDrag { NONE, MOVE, TL, TR, BL, BR }
+
+/**
+ * Moves one corner of [r] by (dnx, dny) in normalized coordinates,
+ * with [corner] as the dragged corner and the opposite corner as
+ * the anchor. Enforces the minimum size and the image bounds, and
+ * when [aspectPx] (pixel width / pixel height) is set, keeps that
+ * aspect ratio by adjusting the vertical edge from the width,
+ * falling back to the height when the width-driven size overflows.
+ */
+private fun resizeCropCorner(
+    r: CropRect,
+    corner: CropDrag,
+    dnx: Float,
+    dny: Float,
+    minW: Float,
+    minH: Float,
+    aspectPx: Float?,
+    imgW: Int,
+    imgH: Int
+): CropRect {
+    val sx = if (corner == CropDrag.TR || corner == CropDrag.BR) 1f else -1f
+    val sy = if (corner == CropDrag.BL || corner == CropDrag.BR) 1f else -1f
+    val ax = if (sx > 0f) r.left else r.right
+    val ay = if (sy > 0f) r.top else r.bottom
+    val startX = if (sx > 0f) r.right else r.left
+    val startY = if (sy > 0f) r.bottom else r.top
+    var px = (startX + dnx).coerceIn(0f, 1f)
+    var py = (startY + dny).coerceIn(0f, 1f)
+    // Minimum size, measured away from the anchor.
+    if (kotlin.math.abs(px - ax) < minW) px = ax + sx * minW
+    if (kotlin.math.abs(py - ay) < minH) py = ay + sy * minH
+    px = px.coerceIn(0f, 1f)
+    py = py.coerceIn(0f, 1f)
+    if (aspectPx != null && aspectPx > 0f && imgW > 0 && imgH > 0) {
+        val wNow = kotlin.math.abs(px - ax)
+        val hFromW = wNow * imgW / (aspectPx * imgH)
+        val targetY = ay + sy * hFromW
+        if (targetY in 0f..1f && hFromW >= minH) {
+            py = targetY
+        } else {
+            val maxH = if (sy > 0f) 1f - ay else ay
+            val hClamped = kotlin.math.abs(py - ay)
+                .coerceIn(minOf(minH, maxH), maxH)
+            py = ay + sy * hClamped
+            val wFromH = hClamped * aspectPx * imgH / imgW
+            val maxW = if (sx > 0f) 1f - ax else ax
+            val wClamped = wFromH.coerceIn(minOf(minW, maxW), maxW)
+            px = ax + sx * wClamped
+            // Re-derive height from the possibly width-clamped size
+            // so the aspect survives a corner hitting both edges.
+            val hFinal = wClamped * imgW / (aspectPx * imgH)
+            if (hFinal <= maxH) py = ay + sy * hFinal
+        }
+    }
+    return CropRect(
+        left = minOf(ax, px),
+        top = minOf(ay, py),
+        right = maxOf(ax, px),
+        bottom = maxOf(ay, py)
+    )
+}
+
+/**
+ * Re-fits [r] to the given pixel aspect ratio, keeping its center
+ * and shrinking to fit inside the current rectangle first, then
+ * inside the image.
+ */
+private fun fitCropAspect(
+    r: CropRect,
+    aspectPx: Float,
+    imgW: Int,
+    imgH: Int
+): CropRect {
+    if (aspectPx <= 0f || imgW <= 0 || imgH <= 0) return r
+    val cx = (r.left + r.right) / 2f
+    val cy = (r.top + r.bottom) / 2f
+    var w = r.width
+    var h = w * imgW / (aspectPx * imgH)
+    if (h > r.height) {
+        h = r.height
+        w = h * aspectPx * imgH / imgW
+    }
+    if (w > 1f) {
+        w = 1f
+        h = w * imgW / (aspectPx * imgH)
+    }
+    if (h > 1f) {
+        h = 1f
+        w = h * aspectPx * imgH / imgW
+    }
+    val l = (cx - w / 2f).coerceIn(0f, maxOf(0f, 1f - w))
+    val t = (cy - h / 2f).coerceIn(0f, maxOf(0f, 1f - h))
+    return CropRect(l, t, l + w, t + h)
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -232,6 +348,15 @@ private fun RawLabScreen() {
     var showBefore by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var histogram by remember { mutableStateOf<Array<IntArray>?>(null) }
+    // Crop mode: edits a draft rectangle/rotation first and only
+    // writes them into params on "完了", so "キャンセル" can restore
+    // the state from before the mode was entered.
+    var cropMode by remember { mutableStateOf(false) }
+    val draftRect = remember { mutableStateOf(CropRect(0f, 0f, 1f, 1f)) }
+    var draftRotation by remember { mutableStateOf(0) }
+    val cropAspect = remember { mutableStateOf<Float?>(null) }
+    var cropBase by remember { mutableStateOf<Bitmap?>(null) }
+    var imageBoxSize by remember { mutableStateOf(IntSize.Zero) }
 
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -251,6 +376,7 @@ private fun RawLabScreen() {
 
     LaunchedEffect(currentUri) {
         val uri = currentUri ?: return@LaunchedEffect
+        cropMode = false
         loading = true
         status = "読み込み中..."
         params = loadStoredParams(context, uri.toString())
@@ -284,6 +410,28 @@ private fun RawLabScreen() {
         storeParams(context, uri.toString(), params)
     }
 
+    // In crop mode the displayed image is the rotated, pixel-edited
+    // but NOT yet cropped bitmap: the crop overlay coordinates are
+    // normalized against this image, matching apply()'s order
+    // (rotation first, then crop in the rotated space).
+    LaunchedEffect(cropMode, draftRotation, loaded) {
+        if (!cropMode) {
+            cropBase = null
+            return@LaunchedEffect
+        }
+        val base = loaded?.base ?: return@LaunchedEffect
+        val uncropped = params.copy(
+            cropLeft = 0f,
+            cropTop = 0f,
+            cropRight = 1f,
+            cropBottom = 1f,
+            rotation = draftRotation
+        )
+        cropBase = withContext(Dispatchers.Default) {
+            ImageProcessor.apply(base, uncropped)
+        }
+    }
+
     LaunchedEffect(edited) {
         val bmp = edited ?: return@LaunchedEffect
         histogram = withContext(Dispatchers.Default) { ImageProcessor.histogram(bmp) }
@@ -304,14 +452,17 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.2", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.3", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.weight(1f))
-            TextButton(onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) }) {
+            TextButton(
+                onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) },
+                enabled = !cropMode
+            ) {
                 Text("開く")
             }
             TextButton(
                 onClick = { params = EditParams() },
-                enabled = loaded != null
+                enabled = loaded != null && !cropMode
             ) {
                 Text("リセット")
             }
@@ -329,7 +480,7 @@ private fun RawLabScreen() {
                         }
                     }
                 },
-                enabled = edited != null
+                enabled = edited != null && !cropMode
             ) {
                 Text("書き出し")
             }
@@ -356,11 +507,170 @@ private fun RawLabScreen() {
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .background(Color(0xFF0B0C0D)),
+                .background(Color(0xFF0B0C0D))
+                .onSizeChanged { imageBoxSize = it },
             contentAlignment = Alignment.Center
         ) {
             when {
                 loading -> CircularProgressIndicator(color = Color(0xFFD0D3D8))
+                cropMode && cropBase != null -> {
+                    val cb = cropBase!!
+                    Image(
+                        bitmap = cb.asImageBitmap(),
+                        contentDescription = "切り抜き中の画像",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    // Geometry of the Fit-displayed image inside this
+                    // Box, needed to map between screen pixels and
+                    // normalized image coordinates.
+                    val boxW = imageBoxSize.width.toFloat()
+                    val boxH = imageBoxSize.height.toFloat()
+                    val fitScale = if (boxW > 0f && boxH > 0f) {
+                        minOf(boxW / cb.width, boxH / cb.height)
+                    } else {
+                        0f
+                    }
+                    val dispW = cb.width * fitScale
+                    val dispH = cb.height * fitScale
+                    val offX = (boxW - dispW) / 2f
+                    val offY = (boxH - dispH) / 2f
+                    if (fitScale > 0f) {
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(cb, imageBoxSize) {
+                                    var dragMode = CropDrag.NONE
+                                    detectDragGestures(
+                                        onDragStart = { start ->
+                                            val r = draftRect.value
+                                            val handlePx = 28.dp.toPx()
+                                            val corners = listOf(
+                                                CropDrag.TL to Offset(
+                                                    offX + r.left * dispW,
+                                                    offY + r.top * dispH
+                                                ),
+                                                CropDrag.TR to Offset(
+                                                    offX + r.right * dispW,
+                                                    offY + r.top * dispH
+                                                ),
+                                                CropDrag.BL to Offset(
+                                                    offX + r.left * dispW,
+                                                    offY + r.bottom * dispH
+                                                ),
+                                                CropDrag.BR to Offset(
+                                                    offX + r.right * dispW,
+                                                    offY + r.bottom * dispH
+                                                )
+                                            )
+                                            val hit = corners.firstOrNull { pair ->
+                                                kotlin.math.abs(start.x - pair.second.x) <= handlePx &&
+                                                    kotlin.math.abs(start.y - pair.second.y) <= handlePx
+                                            }
+                                            dragMode = when {
+                                                hit != null -> hit.first
+                                                start.x >= offX + r.left * dispW &&
+                                                    start.x <= offX + r.right * dispW &&
+                                                    start.y >= offY + r.top * dispH &&
+                                                    start.y <= offY + r.bottom * dispH ->
+                                                    CropDrag.MOVE
+                                                else -> CropDrag.NONE
+                                            }
+                                        },
+                                        onDrag = { change, dragAmount ->
+                                            if (dragMode == CropDrag.NONE) {
+                                                return@detectDragGestures
+                                            }
+                                            change.consume()
+                                            val r = draftRect.value
+                                            // Minimum size: about 10%
+                                            // of the short side, in
+                                            // normalized units.
+                                            val minW = 0.1f * minOf(1f, dispH / dispW)
+                                            val minH = 0.1f * minOf(1f, dispW / dispH)
+                                            val dnx = dragAmount.x / dispW
+                                            val dny = dragAmount.y / dispH
+                                            draftRect.value = when (dragMode) {
+                                                CropDrag.MOVE -> {
+                                                    val dx = dnx.coerceIn(
+                                                        -r.left, 1f - r.right
+                                                    )
+                                                    val dy = dny.coerceIn(
+                                                        -r.top, 1f - r.bottom
+                                                    )
+                                                    CropRect(
+                                                        r.left + dx, r.top + dy,
+                                                        r.right + dx, r.bottom + dy
+                                                    )
+                                                }
+                                                CropDrag.NONE -> r
+                                                else -> resizeCropCorner(
+                                                    r, dragMode, dnx, dny,
+                                                    minW, minH,
+                                                    cropAspect.value,
+                                                    cb.width, cb.height
+                                                )
+                                            }
+                                        },
+                                        onDragEnd = { dragMode = CropDrag.NONE },
+                                        onDragCancel = { dragMode = CropDrag.NONE }
+                                    )
+                                }
+                        ) {
+                            val r = draftRect.value
+                            val x0 = offX + r.left * dispW
+                            val y0 = offY + r.top * dispH
+                            val x1 = offX + r.right * dispW
+                            val y1 = offY + r.bottom * dispH
+                            val dim = Color(0x99000000)
+                            // Dim everything inside the displayed
+                            // image but outside the crop rectangle.
+                            drawRect(
+                                color = dim,
+                                topLeft = Offset(offX, offY),
+                                size = androidx.compose.ui.geometry.Size(dispW, y0 - offY)
+                            )
+                            drawRect(
+                                color = dim,
+                                topLeft = Offset(offX, y1),
+                                size = androidx.compose.ui.geometry.Size(dispW, offY + dispH - y1)
+                            )
+                            drawRect(
+                                color = dim,
+                                topLeft = Offset(offX, y0),
+                                size = androidx.compose.ui.geometry.Size(x0 - offX, y1 - y0)
+                            )
+                            drawRect(
+                                color = dim,
+                                topLeft = Offset(x1, y0),
+                                size = androidx.compose.ui.geometry.Size(offX + dispW - x1, y1 - y0)
+                            )
+                            drawRect(
+                                color = Color.White,
+                                topLeft = Offset(x0, y0),
+                                size = androidx.compose.ui.geometry.Size(x1 - x0, y1 - y0),
+                                style = Stroke(width = 2.dp.toPx())
+                            )
+                            // Corner handles: filled squares.
+                            val handleSize = 14.dp.toPx()
+                            val handleColor = Color.White
+                            for (cx in listOf(x0, x1)) {
+                                for (cy in listOf(y0, y1)) {
+                                    drawRect(
+                                        color = handleColor,
+                                        topLeft = Offset(
+                                            cx - handleSize / 2f,
+                                            cy - handleSize / 2f
+                                        ),
+                                        size = androidx.compose.ui.geometry.Size(
+                                            handleSize, handleSize
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 displayed != null -> {
                     Image(
                         bitmap = displayed.asImageBitmap(),
@@ -420,7 +730,7 @@ private fun RawLabScreen() {
         }
 
         val hist = histogram
-        if (hist != null && displayed != null) {
+        if (hist != null && displayed != null && !cropMode) {
             HistogramView(
                 bins = hist,
                 modifier = Modifier
@@ -430,6 +740,122 @@ private fun RawLabScreen() {
             )
         }
 
+        if (cropMode) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(264.dp)
+                    .background(Color(0xFF1E2023))
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "切り抜き：四隅を引いて大きさ、内側を引いて移動",
+                    fontSize = 12.sp,
+                    color = Color(0xFF9AA0A6)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                val cbForChips = cropBase
+                val aspectOptions: List<Pair<String, Float?>> = listOf(
+                    "自由" to null,
+                    "元画像" to (
+                        if (cbForChips != null && cbForChips.height > 0) {
+                            cbForChips.width.toFloat() / cbForChips.height.toFloat()
+                        } else {
+                            null
+                        }
+                        ),
+                    "1:1" to 1f,
+                    "4:3" to (4f / 3f),
+                    "3:2" to (3f / 2f),
+                    "16:9" to (16f / 9f)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                ) {
+                    for ((label, aspect) in aspectOptions) {
+                        val selected = if (aspect == null) {
+                            cropAspect.value == null
+                        } else {
+                            cropAspect.value == aspect
+                        }
+                        Surface(
+                            color = if (selected) {
+                                Color(0xFFD0D3D8)
+                            } else {
+                                Color(0xFF2A2C30)
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .clickable {
+                                    cropAspect.value = aspect
+                                    val cbNow = cropBase
+                                    if (aspect != null && cbNow != null) {
+                                        draftRect.value = fitCropAspect(
+                                            draftRect.value, aspect,
+                                            cbNow.width, cbNow.height
+                                        )
+                                    }
+                                }
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                color = if (selected) {
+                                    Color(0xFF1A1B1D)
+                                } else {
+                                    Color(0xFFE8EAED)
+                                },
+                                modifier = Modifier.padding(
+                                    horizontal = 12.dp, vertical = 6.dp
+                                )
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    FilledTonalButton(
+                        onClick = { draftRotation = (draftRotation + 90) % 360 }
+                    ) {
+                        Text("回転 90°")
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    TextButton(
+                        onClick = {
+                            draftRect.value = CropRect(0f, 0f, 1f, 1f)
+                            cropAspect.value = null
+                        }
+                    ) {
+                        Text("リセット")
+                    }
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { cropMode = false }) {
+                        Text("キャンセル")
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    FilledTonalButton(
+                        onClick = {
+                            val r = draftRect.value
+                            params = params.copy(
+                                cropLeft = r.left,
+                                cropTop = r.top,
+                                cropRight = r.right,
+                                cropBottom = r.bottom,
+                                rotation = draftRotation
+                            )
+                            cropMode = false
+                        }
+                    ) {
+                        Text("完了")
+                    }
+                }
+            }
+        } else {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -438,6 +864,33 @@ private fun RawLabScreen() {
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(
+                    onClick = {
+                        draftRect.value = CropRect(
+                            params.cropLeft, params.cropTop,
+                            params.cropRight, params.cropBottom
+                        )
+                        draftRotation = params.rotation
+                        cropAspect.value = null
+                        cropMode = true
+                    },
+                    enabled = loaded != null
+                ) {
+                    Text("切り抜き")
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "回転と切り抜きができます",
+                    fontSize = 11.sp,
+                    color = Color(0xFF9AA0A6)
+                )
+            }
             EditSlider("露出", params.exposure, -3f, 3f, "%.2f") {
                 params = params.copy(exposure = it)
             }
@@ -456,10 +909,16 @@ private fun RawLabScreen() {
             EditSlider("黒レベル", params.blacks, -100f, 100f, "%.0f") {
                 params = params.copy(blacks = it)
             }
-            EditSlider("色温度", params.temperature, -100f, 100f, "%.0f") {
+            EditSlider(
+                "色温度", params.temperature, -100f, 100f, "%.0f",
+                dotStart = Color(0xFF5B8DEF), dotEnd = Color(0xFFFFC93C)
+            ) {
                 params = params.copy(temperature = it)
             }
-            EditSlider("色かぶり補正", params.tint, -100f, 100f, "%.0f") {
+            EditSlider(
+                "色かぶり補正", params.tint, -100f, 100f, "%.0f",
+                dotStart = Color(0xFF66BB6A), dotEnd = Color(0xFFD63384)
+            ) {
                 params = params.copy(tint = it)
             }
             EditSlider("彩度", params.saturation, -100f, 100f, "%.0f") {
@@ -475,6 +934,7 @@ private fun RawLabScreen() {
                 modifier = Modifier.padding(top = 4.dp)
             )
         }
+        }
     }
 }
 
@@ -485,6 +945,8 @@ private fun EditSlider(
     min: Float,
     max: Float,
     format: String,
+    dotStart: Color? = null,
+    dotEnd: Color? = null,
     onChange: (Float) -> Unit
 ) {
     Row(
@@ -499,6 +961,14 @@ private fun EditSlider(
             color = Color(0xFFE8EAED),
             modifier = Modifier.width(92.dp)
         )
+        if (dotStart != null) {
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .background(dotStart, CircleShape)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+        }
         Slider(
             value = value,
             onValueChange = onChange,
@@ -510,6 +980,14 @@ private fun EditSlider(
             ),
             modifier = Modifier.weight(1f)
         )
+        if (dotEnd != null) {
+            Spacer(modifier = Modifier.width(5.dp))
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .background(dotEnd, CircleShape)
+            )
+        }
         Text(
             text = String.format(format, value),
             fontSize = 12.sp,
