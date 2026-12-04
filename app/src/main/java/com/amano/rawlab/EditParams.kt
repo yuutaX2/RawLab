@@ -48,6 +48,18 @@ data class EditParams(
     val gradeMidSat: Float = 0f,
     val gradeHighHue: Float = 0f,
     val gradeHighSat: Float = 0f,
+    // Manual vignette correction (v0.7): -100..+100, 0 is
+    // neutral. Positive lifts the corners, negative darkens
+    // them. Applied by ImageProcessor as a radial gain in gamma
+    // space, after colour grading.
+    val vignette: Float = 0f,
+    // Detail (v0.7): spatial filters applied by DetailProcessor
+    // to the edited bitmap, NOT per-pixel edits, so they are not
+    // part of hasNoPixelEdits() - check hasNoDetailEdits()
+    // instead. Each 0..100, 0 is off.
+    val detailSharpen: Float = 0f,
+    val detailNoiseLuma: Float = 0f,
+    val detailNoiseColor: Float = 0f,
     val cropLeft: Float = 0f,
     val cropTop: Float = 0f,
     val cropRight: Float = 1f,
@@ -64,7 +76,8 @@ data class EditParams(
             vibrance == 0f &&
             curveHighlights == 0f && curveLights == 0f &&
             curveDarks == 0f && curveShadows == 0f &&
-            hasNoHslEdits() && hasNoGradingEdits()
+            hasNoHslEdits() && hasNoGradingEdits() &&
+            vignette == 0f
     }
 
     /** True when all four parametric tone curve sliders are 0. */
@@ -87,6 +100,17 @@ data class EditParams(
     fun hasNoGradingEdits(): Boolean {
         return gradeShadowSat == 0f && gradeMidSat == 0f &&
             gradeHighSat == 0f
+    }
+
+    /**
+     * True when all three detail (spatial filter) values are 0.
+     * Kept separate from hasNoPixelEdits(): the detail filters
+     * run on the finished bitmap in DetailProcessor, not inside
+     * ImageProcessor.apply's per-pixel loop.
+     */
+    fun hasNoDetailEdits(): Boolean {
+        return detailSharpen == 0f && detailNoiseLuma == 0f &&
+            detailNoiseColor == 0f
     }
 
     /** Copy with one HSL hue-mixer value replaced (v0.6). */
@@ -152,6 +176,11 @@ data class EditParams(
         o.put("gradeMidSat", gradeMidSat.toDouble())
         o.put("gradeHighHue", gradeHighHue.toDouble())
         o.put("gradeHighSat", gradeHighSat.toDouble())
+        // Vignette and detail keys (v0.7).
+        o.put("vignette", vignette.toDouble())
+        o.put("detailSharpen", detailSharpen.toDouble())
+        o.put("detailNoiseLuma", detailNoiseLuma.toDouble())
+        o.put("detailNoiseColor", detailNoiseColor.toDouble())
         o.put("cropLeft", cropLeft.toDouble())
         o.put("cropTop", cropTop.toDouble())
         o.put("cropRight", cropRight.toDouble())
@@ -227,6 +256,17 @@ data class EditParams(
                     gradeHighHue = o.optDouble("gradeHighHue", 0.0)
                         .toFloat().coerceIn(0f, 360f),
                     gradeHighSat = o.optDouble("gradeHighSat", 0.0)
+                        .toFloat().coerceIn(0f, 100f),
+                    // Vignette / detail keys were added in v0.7;
+                    // older saved JSON has none of them, so every
+                    // read defaults to neutral / off.
+                    vignette = o.optDouble("vignette", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
+                    detailSharpen = o.optDouble("detailSharpen", 0.0)
+                        .toFloat().coerceIn(0f, 100f),
+                    detailNoiseLuma = o.optDouble("detailNoiseLuma", 0.0)
+                        .toFloat().coerceIn(0f, 100f),
+                    detailNoiseColor = o.optDouble("detailNoiseColor", 0.0)
                         .toFloat().coerceIn(0f, 100f),
                     cropLeft = if (cr - cl >= 0.01f) cl else 0f,
                     cropTop = if (cb - ct >= 0.01f) ct else 0f,
