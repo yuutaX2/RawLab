@@ -178,9 +178,9 @@ private enum class CropDrag { NONE, MOVE, TL, TR, BL, BR }
  * Slider categories shown in the bottom tool bar (v0.4.1).
  * "自動" and "切り抜き" in the bar are actions, not categories,
  * so they are not part of this enum. CURVE was added in v0.5,
- * HSL and GRADING in v0.6.
+ * HSL and GRADING in v0.6, DETAIL and LENS in v0.7.
  */
-private enum class EditCategory { LIGHT, COLOR, CURVE, HSL, GRADING }
+private enum class EditCategory { LIGHT, COLOR, CURVE, HSL, GRADING, DETAIL, LENS }
 
 /**
  * Display names of the 8 HSL mixer bands (v0.6), in the same
@@ -350,6 +350,25 @@ private fun storeColorMatrix(context: Context, uriString: String, enabled: Boole
     prefs.edit().putBoolean(prefsKey(uriString) + "_cm", enabled).apply()
 }
 
+/**
+ * Per-photo GainMap lens correction preference (v0.7), stored
+ * next to the colour matrix preference for the same reason: it
+ * is a development setting, not a pixel edit, and flipping it
+ * re-develops the base image from the RAW data. Default is ON,
+ * which only has an effect when the file actually carries a
+ * GainMap (and a visible one only when its gains differ from
+ * 1.0 - the Xperia sample's are all exactly 1.0).
+ */
+private fun loadStoredGainMap(context: Context, uriString: String): Boolean {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getBoolean(prefsKey(uriString) + "_gm", true)
+}
+
+private fun storeGainMap(context: Context, uriString: String, enabled: Boolean) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit().putBoolean(prefsKey(uriString) + "_gm", enabled).apply()
+}
+
 private fun queryDisplayName(context: Context, uri: Uri): String {
     var name = "photo"
     try {
@@ -378,7 +397,8 @@ private fun orientedSize(width: Int, height: Int, orientation: Int): Pair<Int, I
 private fun loadImage(
     context: Context,
     uri: Uri,
-    useColorMatrix: Boolean = true
+    useColorMatrix: Boolean = true,
+    useGainMap: Boolean = true
 ): LoadedImage? {
     val bytes = try {
         context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
@@ -406,7 +426,8 @@ private fun loadImage(
             if (info.isUncompressedRaw) {
                 val developed = try {
                     DngParser.developUncompressed(
-                        bytes, info, WORK_MAX_DIM, useColorMatrix
+                        bytes, info, WORK_MAX_DIM, useColorMatrix,
+                        useGainMap
                     )
                 } catch (e: Exception) {
                     null
@@ -531,8 +552,10 @@ private fun estimateOutputPixels(
  * - regular image: the original bytes decoded at full size, EXIF
  *   orientation applied
  * Then the edit params (rotation / crop / pixel edits), the
- * long-edge cap and output sharpening are applied, in that order,
- * so sharpening always works on the final size.
+ * long-edge cap, the detail filters (v0.7) and output sharpening
+ * are applied, in that order, so both spatial-filter steps work
+ * on the final size (DetailProcessor scales its radii from the
+ * size it is given).
  *
  * Any failure - most importantly OutOfMemoryError on a huge
  * source - falls back to the working-size image ([workingEdited]
@@ -544,14 +567,17 @@ private fun buildExportBitmap(
     params: EditParams,
     settings: ExportSettings,
     workingEdited: Bitmap?,
-    useColorMatrix: Boolean = true
+    useColorMatrix: Boolean = true,
+    useGainMap: Boolean = true
 ): BuiltExport {
     try {
         var full: Bitmap? = null
         val info = loaded.dngInfo
         if (info != null && info.isUncompressedRaw) {
             val developed = DngParser.developFullResolution(
-                loaded.bytes, info, useColorMatrix = useColorMatrix
+                loaded.bytes, info,
+                useColorMatrix = useColorMatrix,
+                useGainMap = useGainMap
             )
             if (developed != null) {
                 full = DngParser.applyOrientation(developed, info.orientation)
@@ -580,6 +606,9 @@ private fun buildExportBitmap(
         if (settings.maxLongEdge > 0) {
             out = ImageProcessor.downscaleTo(out, settings.maxLongEdge)
         }
+        // Detail filters (v0.7) run once on the final-size
+        // image, right before the output sharpening.
+        out = DetailProcessor.apply(out, params)
         if (settings.sharpen > 0) {
             out = ImageProcessor.applyOutputSharpening(out, settings.sharpen)
         }
@@ -590,7 +619,13 @@ private fun buildExportBitmap(
         // Same fallback: a failed full-size build must not lose the
         // export entirely when a good working-size image exists.
     }
-    var fallback = workingEdited ?: ImageProcessor.apply(loaded.base, params)
+    // workingEdited already carries the detail filters (the
+    // preview pipeline applies them), so only the from-scratch
+    // build needs them here - applying them twice would double
+    // the sharpening / noise reduction.
+    var fallback = workingEdited ?: DetailProcessor.apply(
+        ImageProcessor.apply(loaded.base, params), params
+    )
     if (settings.maxLongEdge > 0) {
         fallback = ImageProcessor.downscaleTo(fallback, settings.maxLongEdge)
     }
@@ -742,6 +777,9 @@ private fun RawLabScreen() {
     // Colour matrix conversion for DNG development (v0.5),
     // stored per photo; flipping it re-develops the base image.
     var useColorMatrix by remember { mutableStateOf(true) }
+    // GainMap lens correction for DNG development (v0.7), also
+    // stored per photo and also a re-development setting.
+    var useGainMap by remember { mutableStateOf(true) }
     // Export dialog: settings are persisted, the dialog is shown
     // first and the actual export runs only after "書き出す".
     var exportSettings by remember { mutableStateOf(loadExportSettings(context)) }
@@ -773,8 +811,10 @@ private fun RawLabScreen() {
         params = loadStoredParams(context, uri.toString())
         val cmSetting = loadStoredColorMatrix(context, uri.toString())
         useColorMatrix = cmSetting
+        val gmSetting = loadStoredGainMap(context, uri.toString())
+        useGainMap = gmSetting
         val result = withContext(Dispatchers.IO) {
-            loadImage(context, uri, cmSetting)
+            loadImage(context, uri, cmSetting, gmSetting)
         }
         loaded = result
         edited = result?.base
@@ -795,7 +835,13 @@ private fun RawLabScreen() {
             return@LaunchedEffect
         }
         delay(120)
-        val out = withContext(Dispatchers.Default) { ImageProcessor.apply(base, params) }
+        // Pixel edits first, then the spatial detail filters
+        // (v0.7); DetailProcessor returns its input unchanged
+        // when all three detail values are 0, so this costs
+        // nothing for photos without detail edits.
+        val out = withContext(Dispatchers.Default) {
+            DetailProcessor.apply(ImageProcessor.apply(base, params), params)
+        }
         edited = out
     }
 
@@ -887,7 +933,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.6", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.7", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.weight(1f))
             TextButton(
                 onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) },
@@ -1409,7 +1455,8 @@ private fun RawLabScreen() {
                                                     val dev = DngParser
                                                         .developUncompressed(
                                                             ld.bytes, info,
-                                                            WORK_MAX_DIM, checked
+                                                            WORK_MAX_DIM, checked,
+                                                            useGainMap
                                                         )
                                                     if (dev != null) {
                                                         DngParser.applyOrientation(
@@ -1591,6 +1638,153 @@ private fun RawLabScreen() {
                         color = Color(0xFF9AA0A6),
                         modifier = Modifier.padding(vertical = 2.dp)
                     )
+                }
+                EditCategory.DETAIL -> {
+                    // Spatial filters (v0.7), applied by
+                    // DetailProcessor after the pixel edits, in
+                    // the order colour NR -> luma NR -> sharpen
+                    // there regardless of this display order.
+                    EditSlider(
+                        "シャープネス", params.detailSharpen, 0f, 100f, "%.0f",
+                        onReset = { params = params.copy(detailSharpen = 0f) }
+                    ) {
+                        params = params.copy(detailSharpen = it)
+                    }
+                    EditSlider(
+                        "輝度ノイズ低減", params.detailNoiseLuma, 0f, 100f, "%.0f",
+                        onReset = { params = params.copy(detailNoiseLuma = 0f) }
+                    ) {
+                        params = params.copy(detailNoiseLuma = it)
+                    }
+                    EditSlider(
+                        "カラーノイズ低減", params.detailNoiseColor, 0f, 100f, "%.0f",
+                        onReset = { params = params.copy(detailNoiseColor = 0f) }
+                    ) {
+                        params = params.copy(detailNoiseColor = it)
+                    }
+                    Text(
+                        text = "ノイズ低減は色のムラ（カラー）と明るさのザラつき" +
+                            "（輝度）を別々に抑えます。輝度側は輪郭を残すよう" +
+                            "に効きます",
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        color = Color(0xFF9AA0A6),
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
+                }
+                EditCategory.LENS -> {
+                    // GainMap lens correction (v0.7). Like the
+                    // colour matrix switch, this is a development
+                    // setting: only live for a DNG developed from
+                    // RAW data, and flipping it re-develops the
+                    // base image from the original bytes.
+                    val gmLoaded = loaded
+                    val gmInfo = gmLoaded?.dngInfo
+                    val gmDeveloped = gmLoaded != null &&
+                        gmInfo?.isUncompressedRaw == true &&
+                        !gmLoaded.previewMode
+                    val gmAvailable = gmDeveloped &&
+                        gmInfo?.hasGainMap == true
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "レンズ補正",
+                            fontSize = 13.sp,
+                            color = Color(0xFFE8EAED),
+                            modifier = Modifier.width(92.dp)
+                        )
+                        Switch(
+                            checked = useGainMap,
+                            enabled = gmAvailable,
+                            onCheckedChange = { checked ->
+                                useGainMap = checked
+                                currentUri?.let {
+                                    storeGainMap(
+                                        context, it.toString(), checked
+                                    )
+                                }
+                                val ld = loaded
+                                val info = ld?.dngInfo
+                                if (ld != null && info != null &&
+                                    info.isUncompressedRaw && !ld.previewMode
+                                ) {
+                                    scope.launch {
+                                        status = "再現像中..."
+                                        val newBase =
+                                            withContext(Dispatchers.Default) {
+                                                try {
+                                                    val dev = DngParser
+                                                        .developUncompressed(
+                                                            ld.bytes, info,
+                                                            WORK_MAX_DIM,
+                                                            useColorMatrix,
+                                                            checked
+                                                        )
+                                                    if (dev != null) {
+                                                        DngParser.applyOrientation(
+                                                            dev, info.orientation
+                                                        )
+                                                    } else {
+                                                        null
+                                                    }
+                                                } catch (e: Exception) {
+                                                    null
+                                                }
+                                            }
+                                        if (newBase != null) {
+                                            loaded = ld.copy(base = newBase)
+                                            status = if (checked) {
+                                                "レンズ補正（GainMap）ONで再現像しました"
+                                            } else {
+                                                "レンズ補正（GainMap）OFFで再現像しました"
+                                            }
+                                        } else {
+                                            status = "再現像に失敗しました"
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (useGainMap) "ON" else "OFF",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                    }
+                    if (gmLoaded != null) {
+                        Text(
+                            text = when {
+                                !gmDeveloped ->
+                                    "レンズ補正（GainMap）はDNGのRAW現像時のみ" +
+                                        "有効です（プレビュー表示・JPEG/PNGでは" +
+                                        "使えません）"
+                                gmInfo?.hasGainMap != true ->
+                                    "この写真にはGainMapが含まれていません"
+                                gmInfo?.gainMapIsIdentity == true ->
+                                    "この写真のGainMapは補正なし（全て1.0）の" +
+                                        "ため、ON/OFFで見た目は変わりません"
+                                else ->
+                                    "GainMapによる周辺光量補正が使えます"
+                            },
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = Color(0xFF9AA0A6),
+                            modifier = Modifier.padding(vertical = 2.dp)
+                        )
+                    }
+                    // Manual vignette: an ordinary pixel edit,
+                    // available for every image, not just DNG.
+                    EditSlider(
+                        "周辺光量", params.vignette, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(vignette = 0f) }
+                    ) {
+                        params = params.copy(vignette = it)
+                    }
                 }
             }
             }
@@ -1809,6 +2003,54 @@ private fun RawLabScreen() {
                 )
             }
             CategoryBarItem(
+                label = "ディテール",
+                selected = editCategory == EditCategory.DETAIL,
+                onClick = { editCategory = EditCategory.DETAIL }
+            ) { tint ->
+                // Sharpness glyph: a diamond (fine detail) with
+                // a filled centre point.
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val r = size.width * 0.40f
+                val path = Path()
+                path.moveTo(cx, cy - r)
+                path.lineTo(cx + r, cy)
+                path.lineTo(cx, cy + r)
+                path.lineTo(cx - r, cy)
+                path.close()
+                drawPath(
+                    path, color = tint,
+                    style = Stroke(width = 1.8.dp.toPx())
+                )
+                drawCircle(
+                    color = tint,
+                    radius = size.width * 0.07f,
+                    center = Offset(cx, cy)
+                )
+            }
+            CategoryBarItem(
+                label = "レンズ",
+                selected = editCategory == EditCategory.LENS,
+                onClick = { editCategory = EditCategory.LENS }
+            ) { tint ->
+                // Lens glyph: two concentric circles.
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val stroke = Stroke(width = 1.8.dp.toPx())
+                drawCircle(
+                    color = tint,
+                    radius = size.width * 0.40f,
+                    center = Offset(cx, cy),
+                    style = stroke
+                )
+                drawCircle(
+                    color = tint,
+                    radius = size.width * 0.19f,
+                    center = Offset(cx, cy),
+                    style = stroke
+                )
+            }
+            CategoryBarItem(
                 label = "切り抜き",
                 selected = false,
                 onClick = {
@@ -1982,13 +2224,15 @@ private fun RawLabScreen() {
                                 val paramsSnapshot = params
                                 val workingSnapshot = edited
                                 val colorMatrixSnapshot = useColorMatrix
+                                val gainMapSnapshot = useGainMap
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
                                         try {
                                             val built = buildExportBitmap(
                                                 ld, paramsSnapshot,
                                                 settingsSnapshot, workingSnapshot,
-                                                colorMatrixSnapshot
+                                                colorMatrixSnapshot,
+                                                gainMapSnapshot
                                             )
                                             val ok = exportImage(
                                                 context, built.bitmap,
