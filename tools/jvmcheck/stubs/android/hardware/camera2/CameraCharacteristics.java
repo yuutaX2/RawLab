@@ -1,0 +1,17 @@
+package android.hardware.camera2;
+import java.util.*;
+public final class CameraCharacteristics {
+  public static final class Key<T> { public String getName() { return ""; } }
+  public <T> T get(Key<T> k) { return null; }
+  public List<Key<?>> getKeys() { return null; }
+  public Set<String> getPhysicalCameraIds() { return null; }
+  public List<Key<?>> getKeysNeedingPermission() { return null; }
+  public static final Key<Integer> LENS_FACING = new Key<>();
+  public static final int LENS_FACING_BACK=1, LENS_FACING_FRONT=0, LENS_FACING_EXTERNAL=2;
+  public static final Key<float[]> LENS_INFO_AVAILABLE_FOCAL_LENGTHS = new Key<>(), LENS_INFO_AVAILABLE_APERTURES = new Key<>(), LENS_DISTORTION = new Key<>(), LENS_RADIAL_DISTORTION = new Key<>(), LENS_INTRINSIC_CALIBRATION = new Key<>(), LENS_POSE_TRANSLATION = new Key<>(), LENS_POSE_ROTATION = new Key<>(), LENS_DISTORTION_MAXIMUM_RESOLUTION = new Key<>(), LENS_INTRINSIC_CALIBRATION_MAXIMUM_RESOLUTION = new Key<>();
+  public static final Key<Object> SENSOR_INFO_PHYSICAL_SIZE = new Key<>(), SENSOR_INFO_PIXEL_ARRAY_SIZE = new Key<>(), SENSOR_INFO_ACTIVE_ARRAY_SIZE = new Key<>(), SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE = new Key<>(), SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION = new Key<>();
+  public static final Key<Integer> SENSOR_INFO_COLOR_FILTER_ARRANGEMENT = new Key<>(), SENSOR_INFO_WHITE_LEVEL = new Key<>();
+  public static final int SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB=0,SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG=1,SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG=2,SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR=3,SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGB=4;
+  public static final Key<int[]> DISTORTION_CORRECTION_AVAILABLE_MODES = new Key<>(), STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES = new Key<>(), SHADING_AVAILABLE_MODES = new Key<>(), REQUEST_AVAILABLE_CAPABILITIES = new Key<>();
+  public static final int REQUEST_AVAILABLE_CAPABILITIES_RAW=3,REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR=1,REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING=2,REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT=8,REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA=11,REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR=16;
+}

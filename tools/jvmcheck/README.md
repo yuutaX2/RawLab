@@ -3,7 +3,8 @@
 RawLab の画面以外のコード（`MainActivity.kt` と `Presets.kt` 以外）を、Android SDK なしで
 コンパイルして数値テストするための一式です。アプリのビルド（Gradle）には含まれません。
 
-- `stubs/` … `android.graphics.Bitmap` / `Matrix`、`org.json`、`kotlinx.coroutines.CancellationException`
+- `stubs/` … `android.graphics.Bitmap` / `Matrix`、`org.json`、`kotlinx.coroutines.CancellationException`、
+  `android.hardware.camera2`（v0.19.2、型だけ。LensInfoProbe のコンパイル確認用）
   の最小スタブ。Bitmap は int 配列で実際に動くので、8bit 処理もそのまま実行できます
   （回転は Android と同じ行列計算、縮小は簡易バイリニア）。
 - `tests/Scene.kt` … 合成DNG（10bit、RGGB/GBRG、ノイズ・白飛び・色票・グレーランプ入り）と、

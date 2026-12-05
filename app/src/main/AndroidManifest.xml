@@ -5,6 +5,14 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- v0.19.2: only for the lens information probe (アプリ情報 >
+         レンズ情報を調べる). Android 10+ hides lens distortion /
+         intrinsics from apps without it. The camera is never opened. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
     <application
         android:allowBackup="true"
         android:label="RawLab"

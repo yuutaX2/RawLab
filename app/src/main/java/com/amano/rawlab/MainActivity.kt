@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -84,6 +85,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -1359,6 +1361,52 @@ private fun exportImage(
 }
 
 /**
+ * Saves [text] as a UTF-8 text file in Download/RawLab (v0.19.2,
+ * for the lens information report). Android 10+ only, through
+ * MediaStore's Downloads collection; older versions return false
+ * and the caller points to 共有 instead.
+ */
+private fun saveTextToDownloads(context: Context, name: String, text: String): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+    val values = ContentValues()
+    values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+    values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+    values.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/RawLab")
+    values.put(MediaStore.MediaColumns.IS_PENDING, 1)
+    val resolver = context.contentResolver
+    val uri = try {
+        resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+    } catch (e: Exception) {
+        null
+    } ?: return false
+    var ok = false
+    try {
+        val out = resolver.openOutputStream(uri)
+        if (out != null) {
+            out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            ok = true
+        }
+    } catch (e: Exception) {
+        ok = false
+    }
+    val done = ContentValues()
+    done.put(MediaStore.MediaColumns.IS_PENDING, 0)
+    try {
+        resolver.update(uri, done, null, null)
+    } catch (e: Exception) {
+        // Best effort; the file is still there.
+    }
+    if (!ok) {
+        try {
+            resolver.delete(uri, null, null)
+        } catch (e: Exception) {
+            // Ignore.
+        }
+    }
+    return ok
+}
+
+/**
  * Writes [img] as a 16-bit PNG to Pictures/RawLab (v0.18), with
  * the same naming and MediaStore handling as [exportImage]. The
  * file is written by Png16Writer, as Bitmap.compress cannot write
@@ -1464,6 +1512,12 @@ private fun RawLabScreen() {
     var exportSettings by remember { mutableStateOf(loadExportSettings(context)) }
     var showExportDialog by remember { mutableStateOf(false) }
     var showInfoDialog by remember { mutableStateOf(false) }
+    // Lens information probe (v0.19.2, development tool): the
+    // about dialog opened from the version label, the busy flag
+    // and the finished text report.
+    var showAboutDialog by remember { mutableStateOf(false) }
+    var lensProbeBusy by remember { mutableStateOf(false) }
+    var lensReport by remember { mutableStateOf<String?>(null) }
     var exporting by remember { mutableStateOf(false) }
     var estimatedSizeText by remember { mutableStateOf("―") }
     // Recent-photos library (v0.8), shown on the start screen
@@ -1681,6 +1735,41 @@ private fun RawLabScreen() {
         localMaskBitmap = null
         brushStrokeDraft.value = emptyList()
         status = ""
+    }
+
+    // Lens information probe (v0.19.2). The report is built off
+    // the main thread; the CAMERA permission is asked first
+    // because Android 10+ only shows apps holding it the lens
+    // distortion / intrinsics keys. A refusal still produces a
+    // (partial) report.
+    fun runLensProbe(granted: Boolean) {
+        lensProbeBusy = true
+        scope.launch {
+            val text = withContext(Dispatchers.Default) {
+                try {
+                    LensInfoProbe.report(context, granted)
+                } catch (e: Exception) {
+                    "レンズ情報の取得に失敗しました: " + e.toString()
+                }
+            }
+            lensProbeBusy = false
+            lensReport = text
+        }
+    }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        runLensProbe(granted)
+    }
+    fun startLensProbe() {
+        if (lensProbeBusy) return
+        val granted = context.checkSelfPermission(android.Manifest.permission.CAMERA) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            runLensProbe(true)
+        } else {
+            cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
+        }
     }
 
     val launcher = rememberLauncherForActivityResult(
@@ -1968,7 +2057,16 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.19.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            // Tapping the version opens the about dialog with the
+            // development tools (v0.19.2).
+            Text(
+                text = "v0.19.2",
+                fontSize = 12.sp,
+                color = Color(0xFF9AA0A6),
+                modifier = Modifier
+                    .clickable { showAboutDialog = true }
+                    .padding(vertical = 6.dp)
+            )
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -4304,6 +4402,112 @@ private fun RawLabScreen() {
                 )
             }
         }
+        }
+
+        if (showAboutDialog) {
+            AlertDialog(
+                onDismissRequest = { showAboutDialog = false },
+                title = { Text("RawLab v0.19.2") },
+                text = {
+                    Column {
+                        Text(
+                            text = "開発用ツール",
+                            fontSize = 14.sp,
+                            color = Color(0xFFE8EAED)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "レンズ情報を調べる：この端末の各カメラ（レンズ）について、" +
+                                "Androidに登録されている歪曲・光学中心・周辺減光などの補正情報を" +
+                                "一覧にします。カメラの権限を求められます（撮影はしません）。",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showAboutDialog = false
+                            startLensProbe()
+                        },
+                        enabled = !lensProbeBusy
+                    ) {
+                        Text(if (lensProbeBusy) "調べています…" else "レンズ情報を調べる")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showAboutDialog = false }) {
+                        Text("閉じる")
+                    }
+                }
+            )
+        }
+
+        val reportNow = lensReport
+        if (reportNow != null) {
+            AlertDialog(
+                onDismissRequest = { lensReport = null },
+                title = { Text("レンズ情報") },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = reportNow,
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFFE8EAED)
+                        )
+                    }
+                },
+                confirmButton = {
+                    Row {
+                        TextButton(
+                            onClick = {
+                                val send = Intent(Intent.ACTION_SEND)
+                                send.setType("text/plain")
+                                send.putExtra(Intent.EXTRA_TEXT, reportNow)
+                                send.putExtra(Intent.EXTRA_SUBJECT, "RawLab レンズ情報")
+                                try {
+                                    context.startActivity(
+                                        Intent.createChooser(send, "レンズ情報を送る")
+                                    )
+                                } catch (e: Exception) {
+                                    status = "共有できるアプリが見つかりませんでした"
+                                }
+                            }
+                        ) {
+                            Text("共有")
+                        }
+                        TextButton(
+                            onClick = {
+                                val ok = saveTextToDownloads(
+                                    context,
+                                    "RawLab_lensinfo_" + System.currentTimeMillis() + ".txt",
+                                    reportNow
+                                )
+                                status = if (ok) {
+                                    "レンズ情報を Download/RawLab に保存しました"
+                                } else {
+                                    "レンズ情報を保存できませんでした（「共有」をお使いください）"
+                                }
+                                Toast.makeText(context, status, Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Text("保存")
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { lensReport = null }) {
+                        Text("閉じる")
+                    }
+                }
+            )
         }
 
         if (showInfoDialog && loaded != null) {

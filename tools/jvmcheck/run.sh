@@ -20,7 +20,7 @@ SRC="$ROOT/app/src/main/java/com/amano/rawlab"
 B="$HERE/build"
 mkdir -p "$B/stubs"
 KC="$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar"
-javac -nowarn -d "$B/stubs" "$HERE"/stubs/android/graphics/*.java "$HERE"/stubs/org/json/*.java
+javac -nowarn -d "$B/stubs" $(find "$HERE/stubs" -name "*.java")
 FILES=""
 for f in "$SRC"/*.kt; do
   case "$(basename "$f")" in MainActivity.kt|Presets.kt) ;; *) FILES="$FILES $f";; esac
