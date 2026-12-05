@@ -25,6 +25,12 @@ data class EditParams(
     val tint: Float = 0f,
     val saturation: Float = 0f,
     val vibrance: Float = 0f,
+    // Dehaze (v0.9): a per-pixel approximation applied by
+    // ImageProcessor after the tone curve - positive values
+    // stretch the dark point down and add saturation, negative
+    // values lift the image toward a hazy gray. -100..+100,
+    // 0 is neutral, so it belongs to hasNoPixelEdits().
+    val dehaze: Float = 0f,
     // Parametric tone curve (v0.5): one slider per tonal region,
     // applied after contrast. All -100..+100, 0 is neutral.
     val curveHighlights: Float = 0f,
@@ -60,6 +66,12 @@ data class EditParams(
     val detailSharpen: Float = 0f,
     val detailNoiseLuma: Float = 0f,
     val detailNoiseColor: Float = 0f,
+    // Clarity (v0.9): local contrast in the midtones, applied
+    // by DetailProcessor as a spatial filter like the other
+    // detail values, so it belongs to hasNoDetailEdits() and
+    // NOT to hasNoPixelEdits(). -100..+100, 0 is neutral;
+    // negative values soften the midtones instead.
+    val clarity: Float = 0f,
     val cropLeft: Float = 0f,
     val cropTop: Float = 0f,
     val cropRight: Float = 1f,
@@ -73,7 +85,7 @@ data class EditParams(
         return exposure == 0f && contrast == 0f && highlights == 0f &&
             shadows == 0f && whites == 0f && blacks == 0f &&
             temperature == 0f && tint == 0f && saturation == 0f &&
-            vibrance == 0f &&
+            vibrance == 0f && dehaze == 0f &&
             curveHighlights == 0f && curveLights == 0f &&
             curveDarks == 0f && curveShadows == 0f &&
             hasNoHslEdits() && hasNoGradingEdits() &&
@@ -103,14 +115,14 @@ data class EditParams(
     }
 
     /**
-     * True when all three detail (spatial filter) values are 0.
+     * True when all four detail (spatial filter) values are 0.
      * Kept separate from hasNoPixelEdits(): the detail filters
      * run on the finished bitmap in DetailProcessor, not inside
      * ImageProcessor.apply's per-pixel loop.
      */
     fun hasNoDetailEdits(): Boolean {
         return detailSharpen == 0f && detailNoiseLuma == 0f &&
-            detailNoiseColor == 0f
+            detailNoiseColor == 0f && clarity == 0f
     }
 
     /** Copy with one HSL hue-mixer value replaced (v0.6). */
@@ -161,6 +173,8 @@ data class EditParams(
         o.put("tint", tint.toDouble())
         o.put("saturation", saturation.toDouble())
         o.put("vibrance", vibrance.toDouble())
+        // Dehaze (v0.9).
+        o.put("dehaze", dehaze.toDouble())
         o.put("curveHighlights", curveHighlights.toDouble())
         o.put("curveLights", curveLights.toDouble())
         o.put("curveDarks", curveDarks.toDouble())
@@ -181,6 +195,8 @@ data class EditParams(
         o.put("detailSharpen", detailSharpen.toDouble())
         o.put("detailNoiseLuma", detailNoiseLuma.toDouble())
         o.put("detailNoiseColor", detailNoiseColor.toDouble())
+        // Clarity (v0.9).
+        o.put("clarity", clarity.toDouble())
         o.put("cropLeft", cropLeft.toDouble())
         o.put("cropTop", cropTop.toDouble())
         o.put("cropRight", cropRight.toDouble())
@@ -227,6 +243,10 @@ data class EditParams(
                     tint = o.optDouble("tint", 0.0).toFloat(),
                     saturation = o.optDouble("saturation", 0.0).toFloat(),
                     vibrance = o.optDouble("vibrance", 0.0).toFloat(),
+                    // Dehaze key was added in v0.9; older saved
+                    // JSON has none of it, so default to 0.
+                    dehaze = o.optDouble("dehaze", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
                     // Curve keys were added in v0.5; older saved
                     // JSON has none of them, so default to 0.
                     curveHighlights = o.optDouble("curveHighlights", 0.0)
@@ -268,6 +288,10 @@ data class EditParams(
                         .toFloat().coerceIn(0f, 100f),
                     detailNoiseColor = o.optDouble("detailNoiseColor", 0.0)
                         .toFloat().coerceIn(0f, 100f),
+                    // Clarity key was added in v0.9; older saved
+                    // JSON has none of it, so default to 0.
+                    clarity = o.optDouble("clarity", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
                     cropLeft = if (cr - cl >= 0.01f) cl else 0f,
                     cropTop = if (cb - ct >= 0.01f) ct else 0f,
                     cropRight = if (cr - cl >= 0.01f) cr else 1f,

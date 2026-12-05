@@ -19,11 +19,12 @@ import kotlin.math.roundToInt
  *    a 2.2 power, white balance (temperature / tint) is applied
  *    first, then exposure, whites/blacks levels, shadows/highlights,
  *    contrast, the parametric tone curve (v0.5, defined in gamma
- *    space like a display-referred curve and mapped through a LUT)
- *    and saturation/vibrance, and the result is encoded back with
- *    the inverse gamma. Working in linear space makes the
- *    white-balance gains and the exposure multiplier behave the way
- *    they do in a real RAW developer.
+ *    space like a display-referred curve and mapped through a LUT),
+ *    dehaze (v0.9, a per-channel dark-point stretch plus a
+ *    saturation coupling) and saturation/vibrance, and the result
+ *    is encoded back with the inverse gamma. Working in linear
+ *    space makes the white-balance gains and the exposure
+ *    multiplier behave the way they do in a real RAW developer.
  * 3. Display-referred colour tools (v0.6), applied on the gamma
  *    values produced by step 2: the HSL colour mixer (per-hue-band
  *    hue / saturation / luminance) and colour grading (a hue tint
@@ -81,6 +82,20 @@ object ImageProcessor {
         val tintRB = 1.18.pow(tintT)
         val satBase = p.saturation / 100.0
         val vibBase = p.vibrance / 100.0
+        // Dehaze (v0.9), a per-pixel approximation of the usual
+        // dark-channel dehaze: for a positive slider each channel
+        // is stretched away from a raised dark point,
+        // v' = (v - d) / (1 - d) with d up to 0.12 in linear
+        // space, which deepens the blacks and (through the
+        // saturation coupling below) restores colour; for a
+        // negative slider the channels are pulled toward a hazy
+        // mid gray, v' = v * (1 - k) + 0.18 * k with k up to 0.6,
+        // which ADDS haze. Both branches are strictly monotonic
+        // in v (slopes 1 / (1 - d) > 0 and 1 - k >= 0.4 > 0) and
+        // both are the identity at a 0 slider.
+        val dehazeT = p.dehaze / 100.0
+        val dehazeDark = if (dehazeT > 0.0) dehazeT * 0.12 else 0.0
+        val dehazeLift = if (dehazeT < 0.0) -dehazeT * 0.6 else 0.0
         val shadowAmt = p.shadows / 100.0 * 0.35
         val highlightAmt = p.highlights / 100.0 * 0.35
         // Parametric tone curve LUT (linear in -> linear out),
@@ -201,12 +216,31 @@ object ImageProcessor {
                 ].toDouble()
             }
 
+            // Dehaze (v0.9): the dark-point stretch / haze lift
+            // described above, applied per channel after the
+            // tone curve. Skipped entirely at a 0 slider.
+            if (dehazeT > 0.0) {
+                val denom = 1.0 - dehazeDark
+                r = (r - dehazeDark) / denom
+                g = (g - dehazeDark) / denom
+                b = (b - dehazeDark) / denom
+            } else if (dehazeT < 0.0) {
+                val keep = 1.0 - dehazeLift
+                r = r * keep + 0.18 * dehazeLift
+                g = g * keep + 0.18 * dehazeLift
+                b = b * keep + 0.18 * dehazeLift
+            }
+
             // Saturation and vibrance (vibrance spares already-saturated pixels).
+            // Dehaze couples into the saturation amount: positive
+            // dehaze restores colour (up to +0.30 of amount),
+            // negative dehaze washes it out symmetrically.
             val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
             val maxCh = maxOf(r, g, b)
             val minCh = minOf(r, g, b)
             val satNow = if (maxCh <= 0.0) 0.0 else (maxCh - minCh) / maxCh
-            val amount = 1.0 + satBase + vibBase * (1.0 - satNow)
+            val amount = 1.0 + satBase + dehazeT * 0.30 +
+                vibBase * (1.0 - satNow)
             r = lum + (r - lum) * amount
             g = lum + (g - lum) * amount
             b = lum + (b - lum) * amount

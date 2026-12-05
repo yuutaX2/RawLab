@@ -190,12 +190,52 @@ private data class CropRect(
 private enum class CropDrag { NONE, MOVE, TL, TR, BL, BR }
 
 /**
+ * Geometry of a ContentScale.Fit image inside its box (v0.9,
+ * shared by the local-adjustment overlay): the displayed
+ * image's offset and size in box pixels, with conversions
+ * between box pixels and normalized image coordinates.
+ * Normalized results are clamped to 0..1, so a drag that
+ * leaves the image area pins to its edge.
+ */
+private class FitGeometry(
+    val offX: Float,
+    val offY: Float,
+    val dispW: Float,
+    val dispH: Float
+) {
+    fun toNormalized(pos: Offset): Pair<Float, Float> = Pair(
+        ((pos.x - offX) / dispW).coerceIn(0f, 1f),
+        ((pos.y - offY) / dispH).coerceIn(0f, 1f)
+    )
+
+    fun toPx(nx: Float, ny: Float): Offset =
+        Offset(offX + nx * dispW, offY + ny * dispH)
+}
+
+/** Fit geometry for a [bmpW] x [bmpH] bitmap in a box; null when degenerate. */
+private fun fitGeometry(
+    bmpW: Int,
+    bmpH: Int,
+    boxW: Float,
+    boxH: Float
+): FitGeometry? {
+    if (bmpW <= 0 || bmpH <= 0 || boxW <= 0f || boxH <= 0f) return null
+    val scale = minOf(boxW / bmpW, boxH / bmpH)
+    val dispW = bmpW * scale
+    val dispH = bmpH * scale
+    return FitGeometry((boxW - dispW) / 2f, (boxH - dispH) / 2f, dispW, dispH)
+}
+
+/**
  * Slider categories shown in the bottom tool bar (v0.4.1).
  * "自動" and "切り抜き" in the bar are actions, not categories,
  * so they are not part of this enum. CURVE was added in v0.5,
- * HSL and GRADING in v0.6, DETAIL and LENS in v0.7.
+ * HSL and GRADING in v0.6, DETAIL and LENS in v0.7, LOCAL
+ * (部分補正) in v0.9.
  */
-private enum class EditCategory { LIGHT, COLOR, CURVE, HSL, GRADING, DETAIL, LENS }
+private enum class EditCategory {
+    LIGHT, COLOR, CURVE, HSL, GRADING, DETAIL, LENS, LOCAL
+}
 
 /**
  * Edit-history gesture callbacks (v0.8). EditSlider reports
@@ -365,7 +405,25 @@ private fun loadStoredParams(context: Context, uriString: String): EditParams {
 
 private fun storeParams(context: Context, uriString: String, params: EditParams) {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    prefs.edit().putString(prefsKey(uriString), params.toJson()).apply()
+    val key = prefsKey(uriString)
+    val root = JSONObject(params.toJson())
+    // The local adjustments (v0.9) live in the same per-photo
+    // JSON document, as a "localAdjustments" array outside the
+    // EditParams fields, so writing the params must not drop
+    // them. (The reverse direction is handled the same way in
+    // storeLocalAdjustments, which starts from the stored
+    // document and only replaces that one array.)
+    try {
+        val existing = prefs.getString(key, null)
+        if (existing != null) {
+            val arr = JSONObject(existing).optJSONArray("localAdjustments")
+            if (arr != null) root.put("localAdjustments", arr)
+        }
+    } catch (e: Exception) {
+        // A damaged stored document must not block saving the
+        // params themselves.
+    }
+    prefs.edit().putString(key, root.toString()).apply()
 }
 
 /**
@@ -402,6 +460,49 @@ private fun loadStoredGainMap(context: Context, uriString: String): Boolean {
 private fun storeGainMap(context: Context, uriString: String, enabled: Boolean) {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     prefs.edit().putBoolean(prefsKey(uriString) + "_gm", enabled).apply()
+}
+
+/**
+ * Per-photo local adjustments (v0.9), stored as a
+ * "localAdjustments" array inside the same JSON document as
+ * the EditParams (see storeParams for the other direction of
+ * the merge). They are deliberately NOT part of EditParams:
+ * the undo history snapshots EditParams and presets store
+ * EditParams, and local adjustments belong to neither (see
+ * LocalAdjust.kt).
+ */
+private fun loadStoredLocalAdjustments(
+    context: Context,
+    uriString: String
+): List<LocalAdjustment> {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val text = prefs.getString(prefsKey(uriString), null) ?: return emptyList()
+    return try {
+        localAdjustmentsFromJson(
+            JSONObject(text).optJSONArray("localAdjustments")
+        )
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+private fun storeLocalAdjustments(
+    context: Context,
+    uriString: String,
+    list: List<LocalAdjustment>
+) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val key = prefsKey(uriString)
+    // Start from the stored document so the EditParams fields
+    // survive; only the localAdjustments array is replaced.
+    val root = try {
+        val existing = prefs.getString(key, null)
+        if (existing != null) JSONObject(existing) else JSONObject()
+    } catch (e: Exception) {
+        JSONObject()
+    }
+    root.put("localAdjustments", localAdjustmentsToJson(list))
+    prefs.edit().putString(key, root.toString()).apply()
 }
 
 /**
@@ -766,10 +867,12 @@ private fun estimateOutputPixels(
  * - regular image: the original bytes decoded at full size, EXIF
  *   orientation applied
  * Then the edit params (rotation / crop / pixel edits), the
- * long-edge cap, the detail filters (v0.7) and output sharpening
- * are applied, in that order, so both spatial-filter steps work
- * on the final size (DetailProcessor scales its radii from the
- * size it is given).
+ * long-edge cap, the detail filters (v0.7), the local
+ * adjustments (v0.9, masks rebuilt from their normalized
+ * geometry at the final size) and output sharpening are
+ * applied, in that order, so both spatial steps work on the
+ * final size (DetailProcessor scales its radii from the size
+ * it is given).
  *
  * Any failure - most importantly OutOfMemoryError on a huge
  * source - falls back to the working-size image ([workingEdited]
@@ -782,7 +885,8 @@ private fun buildExportBitmap(
     settings: ExportSettings,
     workingEdited: Bitmap?,
     useColorMatrix: Boolean = true,
-    useGainMap: Boolean = true
+    useGainMap: Boolean = true,
+    localAdjustments: List<LocalAdjustment> = emptyList()
 ): BuiltExport {
     try {
         var full: Bitmap? = null
@@ -821,8 +925,11 @@ private fun buildExportBitmap(
             out = ImageProcessor.downscaleTo(out, settings.maxLongEdge)
         }
         // Detail filters (v0.7) run once on the final-size
-        // image, right before the output sharpening.
+        // image, then the local adjustments (v0.9) with their
+        // masks rebuilt at this size, right before the output
+        // sharpening.
         out = DetailProcessor.apply(out, params)
+        out = LocalAdjustProcessor.apply(out, localAdjustments)
         if (settings.sharpen > 0) {
             out = ImageProcessor.applyOutputSharpening(out, settings.sharpen)
         }
@@ -833,12 +940,16 @@ private fun buildExportBitmap(
         // Same fallback: a failed full-size build must not lose the
         // export entirely when a good working-size image exists.
     }
-    // workingEdited already carries the detail filters (the
-    // preview pipeline applies them), so only the from-scratch
-    // build needs them here - applying them twice would double
-    // the sharpening / noise reduction.
-    var fallback = workingEdited ?: DetailProcessor.apply(
-        ImageProcessor.apply(loaded.base, params), params
+    // workingEdited already carries the detail filters and the
+    // local adjustments (the preview pipeline applies both), so
+    // only the from-scratch build needs them here - applying
+    // them twice would double the sharpening / noise reduction
+    // and re-apply every masked adjustment.
+    var fallback = workingEdited ?: LocalAdjustProcessor.apply(
+        DetailProcessor.apply(
+            ImageProcessor.apply(loaded.base, params), params
+        ),
+        localAdjustments
     )
     if (settings.maxLongEdge > 0) {
         fallback = ImageProcessor.downscaleTo(fallback, settings.maxLongEdge)
@@ -1017,6 +1128,22 @@ private fun RawLabScreen() {
     var showPresetNameDialog by remember { mutableStateOf(false) }
     var presetNameInput by remember { mutableStateOf("") }
     var userPresets by remember { mutableStateOf(loadUserPresets(context)) }
+    // Local adjustments (v0.9): the open photo's masked
+    // adjustments, the selected one's id, the mask-overlay
+    // toggle and its rendered bitmap, and the brush stroke
+    // currently being drawn (committed into the selected brush
+    // adjustment when the drag ends). Local adjustments are
+    // stored per photo like the params but outside EditParams,
+    // so the undo history and presets never see them.
+    var localAdjustments by remember {
+        mutableStateOf<List<LocalAdjustment>>(emptyList())
+    }
+    var selectedLocalId by remember { mutableStateOf<Long?>(null) }
+    var showLocalMask by remember { mutableStateOf(false) }
+    var localMaskBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    val brushStrokeDraft = remember {
+        mutableStateOf<List<Pair<Float, Float>>>(emptyList())
+    }
 
     /** Pushes the current params onto the undo stack. */
     fun pushHistory() {
@@ -1074,6 +1201,37 @@ private fun RawLabScreen() {
         status = "やり直しました"
     }
 
+    /** Adds a fresh local adjustment of [type] and selects it. */
+    fun addLocalAdjustment(type: LocalAdjustType) {
+        val newId = (localAdjustments.maxOfOrNull { it.id } ?: 0L) + 1L
+        localAdjustments = localAdjustments +
+            LocalAdjustment(id = newId, type = type)
+        selectedLocalId = newId
+    }
+
+    /** Replaces the selected local adjustment via [transform]. */
+    fun updateSelectedLocal(transform: (LocalAdjustment) -> LocalAdjustment) {
+        val id = selectedLocalId ?: return
+        localAdjustments = localAdjustments.map {
+            if (it.id == id) transform(it) else it
+        }
+    }
+
+    /** Display name of a local adjustment: type label + ordinal. */
+    fun localDisplayName(target: LocalAdjustment): String {
+        val label = when (target.type) {
+            LocalAdjustType.BRUSH -> "ブラシ"
+            LocalAdjustType.LINEAR -> "線形グラデーション"
+            LocalAdjustType.RADIAL -> "放射グラデーション"
+        }
+        var ordinal = 0
+        for (adj in localAdjustments) {
+            if (adj.type == target.type) ordinal++
+            if (adj.id == target.id) break
+        }
+        return label + " " + ordinal
+    }
+
     /**
      * Back to the start screen (the recent-photos library).
      * Saved edit params stay in storage, so reopening the photo
@@ -1089,6 +1247,11 @@ private fun RawLabScreen() {
         redoStack = emptyList()
         gestureSnapshot = null
         cropMode = false
+        localAdjustments = emptyList()
+        selectedLocalId = null
+        showLocalMask = false
+        localMaskBitmap = null
+        brushStrokeDraft.value = emptyList()
         status = ""
     }
 
@@ -1130,6 +1293,11 @@ private fun RawLabScreen() {
         loading = true
         status = "読み込み中..."
         params = loadStoredParams(context, uri.toString())
+        localAdjustments = loadStoredLocalAdjustments(context, uri.toString())
+        selectedLocalId = null
+        showLocalMask = false
+        localMaskBitmap = null
+        brushStrokeDraft.value = emptyList()
         val cmSetting = loadStoredColorMatrix(context, uri.toString())
         useColorMatrix = cmSetting
         val gmSetting = loadStoredGainMap(context, uri.toString())
@@ -1149,19 +1317,29 @@ private fun RawLabScreen() {
         }
     }
 
-    LaunchedEffect(params, loaded) {
+    LaunchedEffect(params, loaded, localAdjustments) {
         val base = loaded?.base ?: return@LaunchedEffect
-        if (params.isDefault()) {
+        if (params.isDefault() && localAdjustments.isEmpty()) {
             edited = base
             return@LaunchedEffect
         }
         delay(120)
         // Pixel edits first, then the spatial detail filters
-        // (v0.7); DetailProcessor returns its input unchanged
-        // when all three detail values are 0, so this costs
-        // nothing for photos without detail edits.
+        // (v0.7), then the local adjustments (v0.9). Both later
+        // stages return their input unchanged when inactive -
+        // DetailProcessor when all four detail values are 0,
+        // LocalAdjustProcessor when no adjustment is effective -
+        // so this costs nothing for photos without those edits.
+        // (When the params are default but local adjustments
+        // exist, ImageProcessor.apply is a bit-exact no-op, so
+        // running the full chain is still correct.)
         val out = withContext(Dispatchers.Default) {
-            DetailProcessor.apply(ImageProcessor.apply(base, params), params)
+            LocalAdjustProcessor.apply(
+                DetailProcessor.apply(
+                    ImageProcessor.apply(base, params), params
+                ),
+                localAdjustments
+            )
         }
         edited = out
     }
@@ -1170,6 +1348,32 @@ private fun RawLabScreen() {
         val uri = currentUri ?: return@LaunchedEffect
         delay(500)
         storeParams(context, uri.toString(), params)
+    }
+
+    LaunchedEffect(localAdjustments, currentUri) {
+        val uri = currentUri ?: return@LaunchedEffect
+        delay(500)
+        storeLocalAdjustments(context, uri.toString(), localAdjustments)
+    }
+
+    // Mask overlay bitmap for the 部分補正 category (v0.9):
+    // rendered small (256 px wide) from the selected
+    // adjustment's normalized geometry whenever the toggle is
+    // on and the selection or the image changes.
+    LaunchedEffect(showLocalMask, selectedLocalId, localAdjustments, edited) {
+        if (!showLocalMask) {
+            localMaskBitmap = null
+            return@LaunchedEffect
+        }
+        val adj = localAdjustments.firstOrNull { it.id == selectedLocalId }
+        val ed = edited
+        if (adj == null || ed == null) {
+            localMaskBitmap = null
+            return@LaunchedEffect
+        }
+        localMaskBitmap = withContext(Dispatchers.Default) {
+            LocalAdjustProcessor.buildMaskBitmap(adj, ed.width, ed.height, 256)
+        }
     }
 
     // In crop mode the displayed image is the rotated, pixel-edited
@@ -1254,7 +1458,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.8.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.9", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -1483,21 +1687,30 @@ private fun RawLabScreen() {
                     }
                 }
                 displayed != null -> {
+                    // In the 部分補正 category the photo drag is
+                    // the local-adjustment editor (v0.9), so the
+                    // long-press before/after gesture is not
+                    // installed there - the overlay below takes
+                    // the drags instead.
                     Image(
                         bitmap = displayed.asImageBitmap(),
                         contentDescription = "編集中の画像",
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(loaded) {
-                                detectTapGestures(
-                                    onPress = {
-                                        showBefore = true
-                                        tryAwaitRelease()
-                                        showBefore = false
-                                    }
-                                )
-                            }
+                        modifier = if (editCategory == EditCategory.LOCAL) {
+                            Modifier.fillMaxSize()
+                        } else {
+                            Modifier
+                                .fillMaxSize()
+                                .pointerInput(loaded) {
+                                    detectTapGestures(
+                                        onPress = {
+                                            showBefore = true
+                                            tryAwaitRelease()
+                                            showBefore = false
+                                        }
+                                    )
+                                }
+                        }
                     )
                     if (loaded?.previewMode == true) {
                         Surface(
@@ -1527,6 +1740,415 @@ private fun RawLabScreen() {
                                 color = Color(0xFFE8EAED),
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
+                        }
+                    }
+                    if (editCategory == EditCategory.LOCAL) {
+                        // Local adjustment overlay (v0.9): the
+                        // optional red mask of the selected
+                        // adjustment, plus a Canvas that draws its
+                        // geometry and takes the drags - brush
+                        // strokes are drawn, gradient handles are
+                        // dragged. Coordinates are normalized
+                        // against the displayed (edited) bitmap,
+                        // matching the processor's mask space.
+                        val dispBmp = displayed
+                        val maskBmp = localMaskBitmap
+                        if (showLocalMask && maskBmp != null) {
+                            Image(
+                                bitmap = maskBmp.asImageBitmap(),
+                                contentDescription = "マスク表示",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(selectedLocalId) {
+                                    // dragHandle: 0 = start /
+                                    // center, 1 = end / right
+                                    // edge, 2 = bottom edge
+                                    // (radial), 3 = linear
+                                    // midpoint (moves both ends).
+                                    var dragHandle = -1
+                                    detectDragGestures(
+                                        onDragStart = { start ->
+                                            dragHandle = -1
+                                            val adj = localAdjustments
+                                                .firstOrNull {
+                                                    it.id == selectedLocalId
+                                                }
+                                            val bmp = edited
+                                            if (adj != null && bmp != null) {
+                                                val geo = fitGeometry(
+                                                    bmp.width, bmp.height,
+                                                    size.width.toFloat(),
+                                                    size.height.toFloat()
+                                                )
+                                                if (geo != null) {
+                                                    val threshold = 32.dp.toPx()
+                                                    when (adj.type) {
+                                                        LocalAdjustType.BRUSH -> {
+                                                            brushStrokeDraft.value =
+                                                                listOf(
+                                                                    geo.toNormalized(start)
+                                                                )
+                                                        }
+                                                        LocalAdjustType.LINEAR -> {
+                                                            val startPx = geo.toPx(
+                                                                adj.startX, adj.startY
+                                                            )
+                                                            val endPx = geo.toPx(
+                                                                adj.endX, adj.endY
+                                                            )
+                                                            val midPx = geo.toPx(
+                                                                (adj.startX + adj.endX) / 2f,
+                                                                (adj.startY + adj.endY) / 2f
+                                                            )
+                                                            dragHandle = when {
+                                                                (start - startPx)
+                                                                    .getDistance() <=
+                                                                    threshold -> 0
+                                                                (start - endPx)
+                                                                    .getDistance() <=
+                                                                    threshold -> 1
+                                                                (start - midPx)
+                                                                    .getDistance() <=
+                                                                    threshold -> 3
+                                                                else -> -1
+                                                            }
+                                                        }
+                                                        LocalAdjustType.RADIAL -> {
+                                                            val centerPx = geo.toPx(
+                                                                adj.centerX, adj.centerY
+                                                            )
+                                                            val rightPx = geo.toPx(
+                                                                adj.centerX + adj.radiusX,
+                                                                adj.centerY
+                                                            )
+                                                            val bottomPx = geo.toPx(
+                                                                adj.centerX,
+                                                                adj.centerY + adj.radiusY
+                                                            )
+                                                            dragHandle = when {
+                                                                (start - centerPx)
+                                                                    .getDistance() <=
+                                                                    threshold -> 0
+                                                                (start - rightPx)
+                                                                    .getDistance() <=
+                                                                    threshold -> 1
+                                                                (start - bottomPx)
+                                                                    .getDistance() <=
+                                                                    threshold -> 2
+                                                                else -> -1
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onDrag = { change, dragAmount ->
+                                            val adj = localAdjustments
+                                                .firstOrNull {
+                                                    it.id == selectedLocalId
+                                                }
+                                            val bmp = edited
+                                            if (adj != null && bmp != null) {
+                                                val geo = fitGeometry(
+                                                    bmp.width, bmp.height,
+                                                    size.width.toFloat(),
+                                                    size.height.toFloat()
+                                                )
+                                                if (geo != null) {
+                                                    when (adj.type) {
+                                                        LocalAdjustType.BRUSH -> {
+                                                            change.consume()
+                                                            val n = geo
+                                                                .toNormalized(
+                                                                    change.position
+                                                                )
+                                                            val draft =
+                                                                brushStrokeDraft.value
+                                                            val last =
+                                                                draft.lastOrNull()
+                                                            if (last == null) {
+                                                                brushStrokeDraft.value =
+                                                                    listOf(n)
+                                                            } else {
+                                                                val dx =
+                                                                    n.first - last.first
+                                                                val dy =
+                                                                    n.second - last.second
+                                                                if (dx * dx + dy * dy >=
+                                                                    0.0025f * 0.0025f
+                                                                ) {
+                                                                    brushStrokeDraft.value =
+                                                                        draft + n
+                                                                }
+                                                            }
+                                                        }
+                                                        LocalAdjustType.LINEAR -> {
+                                                            if (dragHandle >= 0) {
+                                                                change.consume()
+                                                                val n = geo
+                                                                    .toNormalized(
+                                                                        change.position
+                                                                    )
+                                                                when (dragHandle) {
+                                                                    0 -> updateSelectedLocal {
+                                                                        it.copy(
+                                                                            startX = n.first,
+                                                                            startY = n.second
+                                                                        )
+                                                                    }
+                                                                    1 -> updateSelectedLocal {
+                                                                        it.copy(
+                                                                            endX = n.first,
+                                                                            endY = n.second
+                                                                        )
+                                                                    }
+                                                                    else -> {
+                                                                        val dnx =
+                                                                            dragAmount.x /
+                                                                                geo.dispW
+                                                                        val dny =
+                                                                            dragAmount.y /
+                                                                                geo.dispH
+                                                                        updateSelectedLocal {
+                                                                            it.copy(
+                                                                                startX = (it.startX + dnx)
+                                                                                    .coerceIn(0f, 1f),
+                                                                                startY = (it.startY + dny)
+                                                                                    .coerceIn(0f, 1f),
+                                                                                endX = (it.endX + dnx)
+                                                                                    .coerceIn(0f, 1f),
+                                                                                endY = (it.endY + dny)
+                                                                                    .coerceIn(0f, 1f)
+                                                                            )
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        LocalAdjustType.RADIAL -> {
+                                                            if (dragHandle >= 0) {
+                                                                change.consume()
+                                                                val n = geo
+                                                                    .toNormalized(
+                                                                        change.position
+                                                                    )
+                                                                when (dragHandle) {
+                                                                    0 -> updateSelectedLocal {
+                                                                        it.copy(
+                                                                            centerX = n.first,
+                                                                            centerY = n.second
+                                                                        )
+                                                                    }
+                                                                    1 -> updateSelectedLocal {
+                                                                        it.copy(
+                                                                            radiusX = kotlin.math
+                                                                                .abs(
+                                                                                    n.first -
+                                                                                        it.centerX
+                                                                                )
+                                                                                .coerceIn(
+                                                                                    0.03f, 1.5f
+                                                                                )
+                                                                        )
+                                                                    }
+                                                                    else -> updateSelectedLocal {
+                                                                        it.copy(
+                                                                            radiusY = kotlin.math
+                                                                                .abs(
+                                                                                    n.second -
+                                                                                        it.centerY
+                                                                                )
+                                                                                .coerceIn(
+                                                                                    0.03f, 1.5f
+                                                                                )
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onDragEnd = {
+                                            val draft = brushStrokeDraft.value
+                                            if (draft.isNotEmpty()) {
+                                                val adj = localAdjustments
+                                                    .firstOrNull {
+                                                        it.id == selectedLocalId
+                                                    }
+                                                if (adj != null &&
+                                                    adj.type ==
+                                                    LocalAdjustType.BRUSH
+                                                ) {
+                                                    updateSelectedLocal {
+                                                        it.copy(
+                                                            strokes = it.strokes +
+                                                                listOf(draft)
+                                                        )
+                                                    }
+                                                }
+                                                brushStrokeDraft.value =
+                                                    emptyList()
+                                            }
+                                            dragHandle = -1
+                                        },
+                                        onDragCancel = {
+                                            brushStrokeDraft.value = emptyList()
+                                            dragHandle = -1
+                                        }
+                                    )
+                                }
+                        ) {
+                            val adj = localAdjustments.firstOrNull {
+                                it.id == selectedLocalId
+                            }
+                            if (adj != null) {
+                                val geo = fitGeometry(
+                                    dispBmp.width, dispBmp.height,
+                                    size.width, size.height
+                                )
+                                if (geo != null) {
+                                    val handleColor = Color.White
+                                    when (adj.type) {
+                                        LocalAdjustType.BRUSH -> {
+                                            val radiusPx = adj.brushSize *
+                                                minOf(geo.dispW, geo.dispH)
+                                            val strokesToDraw =
+                                                adj.strokes.map { it to 0.45f } +
+                                                    listOf(
+                                                        brushStrokeDraft.value to 0.85f
+                                                    )
+                                            for ((stroke, alpha) in strokesToDraw) {
+                                                if (stroke.isEmpty()) continue
+                                                val col = handleColor.copy(
+                                                    alpha = alpha
+                                                )
+                                                if (stroke.size == 1) {
+                                                    drawCircle(
+                                                        color = col,
+                                                        radius = radiusPx,
+                                                        center = geo.toPx(
+                                                            stroke[0].first,
+                                                            stroke[0].second
+                                                        )
+                                                    )
+                                                } else {
+                                                    for (i in 0 until
+                                                        stroke.size - 1) {
+                                                        drawLine(
+                                                            color = col,
+                                                            start = geo.toPx(
+                                                                stroke[i].first,
+                                                                stroke[i].second
+                                                            ),
+                                                            end = geo.toPx(
+                                                                stroke[i + 1].first,
+                                                                stroke[i + 1].second
+                                                            ),
+                                                            strokeWidth = radiusPx * 2f,
+                                                            cap = StrokeCap.Round
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        LocalAdjustType.LINEAR -> {
+                                            val startPx = geo.toPx(
+                                                adj.startX, adj.startY
+                                            )
+                                            val endPx = geo.toPx(
+                                                adj.endX, adj.endY
+                                            )
+                                            drawLine(
+                                                color = handleColor.copy(
+                                                    alpha = 0.9f
+                                                ),
+                                                start = startPx,
+                                                end = endPx,
+                                                strokeWidth = 2.dp.toPx()
+                                            )
+                                            val hr = 9.dp.toPx()
+                                            for (hp in listOf(startPx, endPx)) {
+                                                drawCircle(
+                                                    color = handleColor,
+                                                    radius = hr,
+                                                    center = hp
+                                                )
+                                                drawCircle(
+                                                    color = Color(0xFF1A1B1D),
+                                                    radius = hr,
+                                                    center = hp,
+                                                    style = Stroke(
+                                                        width = 1.5.dp.toPx()
+                                                    )
+                                                )
+                                            }
+                                            drawCircle(
+                                                color = handleColor.copy(
+                                                    alpha = 0.8f
+                                                ),
+                                                radius = 4.5.dp.toPx(),
+                                                center = geo.toPx(
+                                                    (adj.startX + adj.endX) / 2f,
+                                                    (adj.startY + adj.endY) / 2f
+                                                )
+                                            )
+                                        }
+                                        LocalAdjustType.RADIAL -> {
+                                            val cxPx = geo.offX +
+                                                adj.centerX * geo.dispW
+                                            val cyPx = geo.offY +
+                                                adj.centerY * geo.dispH
+                                            val rxPx = adj.radiusX * geo.dispW
+                                            val ryPx = adj.radiusY * geo.dispH
+                                            drawOval(
+                                                color = handleColor.copy(
+                                                    alpha = 0.9f
+                                                ),
+                                                topLeft = Offset(
+                                                    cxPx - rxPx, cyPx - ryPx
+                                                ),
+                                                size = androidx.compose.ui.geometry
+                                                    .Size(rxPx * 2f, ryPx * 2f),
+                                                style = Stroke(
+                                                    width = 2.dp.toPx()
+                                                )
+                                            )
+                                            val hr = 9.dp.toPx()
+                                            drawCircle(
+                                                color = handleColor,
+                                                radius = hr,
+                                                center = Offset(cxPx, cyPx)
+                                            )
+                                            drawCircle(
+                                                color = Color(0xFF1A1B1D),
+                                                radius = hr,
+                                                center = Offset(cxPx, cyPx),
+                                                style = Stroke(
+                                                    width = 1.5.dp.toPx()
+                                                )
+                                            )
+                                            val er = 6.dp.toPx()
+                                            drawCircle(
+                                                color = handleColor,
+                                                radius = er,
+                                                center = Offset(cxPx + rxPx, cyPx)
+                                            )
+                                            drawCircle(
+                                                color = handleColor,
+                                                radius = er,
+                                                center = Offset(cxPx, cyPx + ryPx)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1790,6 +2412,16 @@ private fun RawLabScreen() {
                     ) {
                         params = params.copy(blacks = it)
                     }
+                    // Dehaze (v0.9): a per-pixel approximation in
+                    // ImageProcessor (dark-point stretch plus a
+                    // saturation coupling for positive values, a
+                    // lift toward hazy gray for negative ones).
+                    EditSlider(
+                        "かすみ除去", params.dehaze, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(dehaze = 0f) }
+                    ) {
+                        params = params.copy(dehaze = it)
+                    }
                 }
                 EditCategory.COLOR -> {
                     EditSlider(
@@ -2048,10 +2680,17 @@ private fun RawLabScreen() {
                     )
                 }
                 EditCategory.DETAIL -> {
-                    // Spatial filters (v0.7), applied by
-                    // DetailProcessor after the pixel edits, in
-                    // the order colour NR -> luma NR -> sharpen
-                    // there regardless of this display order.
+                    // Spatial filters (v0.7, clarity added in
+                    // v0.9), applied by DetailProcessor after the
+                    // pixel edits, in the order colour NR -> luma
+                    // NR -> clarity -> sharpen there regardless of
+                    // this display order.
+                    EditSlider(
+                        "明瞭度", params.clarity, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(clarity = 0f) }
+                    ) {
+                        params = params.copy(clarity = it)
+                    }
                     EditSlider(
                         "シャープネス", params.detailSharpen, 0f, 100f, "%.0f",
                         onReset = { params = params.copy(detailSharpen = 0f) }
@@ -2073,7 +2712,8 @@ private fun RawLabScreen() {
                     Text(
                         text = "ノイズ低減は色のムラ（カラー）と明るさのザラつき" +
                             "（輝度）を別々に抑えます。輝度側は輪郭を残すよう" +
-                            "に効きます",
+                            "に効きます。明瞭度は中間調だけの局所コントラスト" +
+                            "で、マイナスで柔らかくなります",
                         fontSize = 11.sp,
                         lineHeight = 14.sp,
                         color = Color(0xFF9AA0A6),
@@ -2194,6 +2834,244 @@ private fun RawLabScreen() {
                         params = params.copy(vignette = it)
                     }
                 }
+                EditCategory.LOCAL -> {
+                    // Local adjustments (v0.9). The geometry is
+                    // edited by dragging on the photo (see the
+                    // overlay in the image area); this panel adds
+                    // and selects adjustments and edits the
+                    // selected one's values. The EditSliders here
+                    // write to the adjustment list, not to params,
+                    // so the gesture callbacks around the panel
+                    // simply find no params change and record no
+                    // history - local adjustments are outside the
+                    // undo history by design.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(36.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ExportChip("+ ブラシ", false) {
+                            addLocalAdjustment(LocalAdjustType.BRUSH)
+                        }
+                        ExportChip("+ 線形", false) {
+                            addLocalAdjustment(LocalAdjustType.LINEAR)
+                        }
+                        ExportChip("+ 放射", false) {
+                            addLocalAdjustment(LocalAdjustType.RADIAL)
+                        }
+                    }
+                    if (localAdjustments.isEmpty()) {
+                        Text(
+                            text = "上のボタンで部分補正を追加します。" +
+                                "ブラシは写真をなぞって描き、線形／放射は" +
+                                "写真上のハンドルを引いて位置を決めます",
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = Color(0xFF9AA0A6),
+                            modifier = Modifier.padding(vertical = 2.dp)
+                        )
+                    }
+                    for (adj in localAdjustments) {
+                        LocalAdjustRow(
+                            name = localDisplayName(adj),
+                            selected = adj.id == selectedLocalId,
+                            onSelect = { selectedLocalId = adj.id },
+                            onDelete = {
+                                localAdjustments =
+                                    localAdjustments.filter { it.id != adj.id }
+                                if (selectedLocalId == adj.id) {
+                                    selectedLocalId = null
+                                }
+                            }
+                        )
+                    }
+                    val sel = localAdjustments.firstOrNull {
+                        it.id == selectedLocalId
+                    }
+                    if (sel != null) {
+                        if (sel.type == LocalAdjustType.BRUSH) {
+                            EditSlider(
+                                "ブラシサイズ",
+                                sel.brushSize.coerceIn(0.01f, 0.30f) * 100f,
+                                1f, 30f, "%.0f",
+                                onReset = {
+                                    updateSelectedLocal {
+                                        it.copy(brushSize = 0.08f)
+                                    }
+                                }
+                            ) { v ->
+                                updateSelectedLocal {
+                                    it.copy(brushSize = v / 100f)
+                                }
+                            }
+                        }
+                        if (sel.type == LocalAdjustType.RADIAL) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(36.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ExportChip("内側", !sel.invert) {
+                                    updateSelectedLocal {
+                                        it.copy(invert = false)
+                                    }
+                                }
+                                ExportChip("外側", sel.invert) {
+                                    updateSelectedLocal {
+                                        it.copy(invert = true)
+                                    }
+                                }
+                                Text(
+                                    text = "補正する側",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF9AA0A6)
+                                )
+                            }
+                        }
+                        EditSlider(
+                            "露出", sel.values.exposure, -3f, 3f, "%.2f",
+                            onReset = {
+                                updateSelectedLocal {
+                                    it.copy(
+                                        values = it.values.copy(exposure = 0f)
+                                    )
+                                }
+                            }
+                        ) { v ->
+                            updateSelectedLocal {
+                                it.copy(values = it.values.copy(exposure = v))
+                            }
+                        }
+                        EditSlider(
+                            "コントラスト", sel.values.contrast,
+                            -100f, 100f, "%.0f",
+                            onReset = {
+                                updateSelectedLocal {
+                                    it.copy(
+                                        values = it.values.copy(contrast = 0f)
+                                    )
+                                }
+                            }
+                        ) { v ->
+                            updateSelectedLocal {
+                                it.copy(values = it.values.copy(contrast = v))
+                            }
+                        }
+                        EditSlider(
+                            "ハイライト", sel.values.highlights,
+                            -100f, 100f, "%.0f",
+                            onReset = {
+                                updateSelectedLocal {
+                                    it.copy(
+                                        values = it.values.copy(highlights = 0f)
+                                    )
+                                }
+                            }
+                        ) { v ->
+                            updateSelectedLocal {
+                                it.copy(values = it.values.copy(highlights = v))
+                            }
+                        }
+                        EditSlider(
+                            "シャドウ", sel.values.shadows,
+                            -100f, 100f, "%.0f",
+                            onReset = {
+                                updateSelectedLocal {
+                                    it.copy(
+                                        values = it.values.copy(shadows = 0f)
+                                    )
+                                }
+                            }
+                        ) { v ->
+                            updateSelectedLocal {
+                                it.copy(values = it.values.copy(shadows = v))
+                            }
+                        }
+                        EditSlider(
+                            "彩度", sel.values.saturation,
+                            -100f, 100f, "%.0f",
+                            onReset = {
+                                updateSelectedLocal {
+                                    it.copy(
+                                        values = it.values.copy(saturation = 0f)
+                                    )
+                                }
+                            }
+                        ) { v ->
+                            updateSelectedLocal {
+                                it.copy(values = it.values.copy(saturation = v))
+                            }
+                        }
+                        EditSlider(
+                            "色温度", sel.values.temperature,
+                            -100f, 100f, "%.0f",
+                            onReset = {
+                                updateSelectedLocal {
+                                    it.copy(
+                                        values = it.values.copy(temperature = 0f)
+                                    )
+                                }
+                            }
+                        ) { v ->
+                            updateSelectedLocal {
+                                it.copy(values = it.values.copy(temperature = v))
+                            }
+                        }
+                        EditSlider(
+                            "フェザー", sel.feather, 0f, 100f, "%.0f",
+                            onReset = {
+                                updateSelectedLocal {
+                                    it.copy(feather = 50f)
+                                }
+                            }
+                        ) { v ->
+                            updateSelectedLocal { it.copy(feather = v) }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "マスク表示",
+                                fontSize = 13.sp,
+                                color = Color(0xFFE8EAED),
+                                modifier = Modifier.width(92.dp)
+                            )
+                            Switch(
+                                checked = showLocalMask,
+                                onCheckedChange = { showLocalMask = it }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (showLocalMask) "ON" else "OFF",
+                                fontSize = 12.sp,
+                                color = Color(0xFF9AA0A6)
+                            )
+                        }
+                        Text(
+                            text = when (sel.type) {
+                                LocalAdjustType.BRUSH ->
+                                    "写真をなぞると、その軌跡の内側だけに" +
+                                        "補正が効きます"
+                                LocalAdjustType.LINEAR ->
+                                    "写真上の両端のハンドルで向きと幅を、" +
+                                        "中央の点で位置を動かします"
+                                LocalAdjustType.RADIAL ->
+                                    "写真上の中央のハンドルで移動、右と下の" +
+                                        "点で大きさを変えます"
+                            },
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = Color(0xFF9AA0A6),
+                            modifier = Modifier.padding(vertical = 2.dp)
+                        )
+                    }
+                }
             }
             }
             Column(modifier = Modifier.height(32.dp)) {
@@ -2206,7 +3084,11 @@ private fun RawLabScreen() {
                     modifier = Modifier.padding(top = 3.dp)
                 )
                 Text(
-                    text = "画像を押している間、編集前が表示されます",
+                    text = if (editCategory == EditCategory.LOCAL) {
+                        "部分補正の選択中は、写真をドラッグして編集します"
+                    } else {
+                        "画像を押している間、編集前が表示されます"
+                    },
                     fontSize = 11.sp,
                     lineHeight = 13.sp,
                     maxLines = 1,
@@ -2462,6 +3344,39 @@ private fun RawLabScreen() {
                 )
             }
             CategoryBarItem(
+                label = "部分補正",
+                selected = editCategory == EditCategory.LOCAL,
+                onClick = { editCategory = EditCategory.LOCAL }
+            ) { tint ->
+                // Local adjustment glyph: a radial-gradient
+                // circle with a brush stroke crossing it.
+                val cx = size.width * 0.60f
+                val cy = size.height * 0.40f
+                drawCircle(
+                    color = tint,
+                    radius = size.width * 0.26f,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 1.8.dp.toPx())
+                )
+                drawCircle(
+                    color = tint,
+                    radius = size.width * 0.07f,
+                    center = Offset(cx, cy)
+                )
+                drawLine(
+                    color = tint,
+                    start = Offset(size.width * 0.14f, size.height * 0.86f),
+                    end = Offset(size.width * 0.42f, size.height * 0.58f),
+                    strokeWidth = 3.2.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawCircle(
+                    color = tint,
+                    radius = size.width * 0.08f,
+                    center = Offset(size.width * 0.14f, size.height * 0.86f)
+                )
+            }
+            CategoryBarItem(
                 label = "切り抜き",
                 selected = false,
                 onClick = {
@@ -2666,6 +3581,7 @@ private fun RawLabScreen() {
                                 val workingSnapshot = edited
                                 val colorMatrixSnapshot = useColorMatrix
                                 val gainMapSnapshot = useGainMap
+                                val localSnapshot = localAdjustments
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
                                         try {
@@ -2673,7 +3589,8 @@ private fun RawLabScreen() {
                                                 ld, paramsSnapshot,
                                                 settingsSnapshot, workingSnapshot,
                                                 colorMatrixSnapshot,
-                                                gainMapSnapshot
+                                                gainMapSnapshot,
+                                                localSnapshot
                                             )
                                             val ok = exportImage(
                                                 context, built.bitmap,
@@ -3065,6 +3982,43 @@ private fun PresetRow(
             TextButton(onClick = onDelete) {
                 Text("削除")
             }
+        }
+    }
+}
+
+/**
+ * One row of the local adjustment list in the 部分補正 panel
+ * (v0.9): tapping selects the adjustment (its sliders and its
+ * on-photo handles become active), the delete button removes
+ * it. The selected row gets the same neutral highlight as the
+ * rest of the app.
+ */
+@Composable
+private fun LocalAdjustRow(
+    name: String,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                if (selected) Color(0xFF2F3237) else Color.Transparent,
+                RoundedCornerShape(8.dp)
+            )
+            .clickable { onSelect() }
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = name,
+            fontSize = 13.sp,
+            color = Color(0xFFE8EAED),
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onDelete) {
+            Text("削除")
         }
     }
 }

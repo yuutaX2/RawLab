@@ -19,7 +19,14 @@ import kotlin.math.roundToInt
  *    lot from the original (an edge), the mix tends to 0 and
  *    the edge survives; in flat areas the mix is the full
  *    slider amount.
- * 3. Sharpening: a plain unsharp mask (src + amount x
+ * 3. Clarity (v0.9): local contrast in the midtones. The luma
+ *    difference against a wide blur is added back to all three
+ *    channels (so hue does not shift), weighted by a parabolic
+ *    midtone weight that is 0 at luma 0 and 1 and 1 at luma
+ *    0.5, so shadows and highlights keep their contrast and
+ *    only the middle gains (or, for a negative slider, loses)
+ *    local contrast.
+ * 4. Sharpening: a plain unsharp mask (src + amount x
  *    (src - blur)).
  *
  * The blur is a separable sliding-window box blur, O(1) per
@@ -28,10 +35,10 @@ import kotlin.math.roundToInt
  * full-resolution export gets proportionally larger ones.
  *
  * Processing runs in horizontal bands whose input strip is
- * extended by the sum of the three radii (the halo), so the
+ * extended by the sum of the four radii (the halo), so the
  * only allocations are strip-sized float arrays even at full
  * resolution; band boundaries are seamless because every stage
- * reads real neighbouring rows from the strip. When all three
+ * reads real neighbouring rows from the strip. When all four
  * detail values are 0, [apply] returns [src] itself.
  */
 object DetailProcessor {
@@ -57,7 +64,15 @@ object DetailProcessor {
         } else {
             0
         }
-        val halo = radiusColor + radiusLuma + radiusSharp
+        // Clarity (v0.9) needs a much wider blur than the noise
+        // stages - local contrast lives at a larger scale. The
+        // slider is signed, so the test is != 0, not > 0.
+        val radiusClarity = if (p.clarity != 0f) {
+            (5.0 * scale).roundToInt().coerceIn(2, 12)
+        } else {
+            0
+        }
+        val halo = radiusColor + radiusLuma + radiusSharp + radiusClarity
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val bandRows = 192
         var y0 = 0
@@ -67,7 +82,7 @@ object DetailProcessor {
             val stripBottom = minOf(h, y1 + halo)
             processStrip(
                 src, out, p, stripTop, stripBottom, y0, y1,
-                radiusColor, radiusLuma, radiusSharp
+                radiusColor, radiusLuma, radiusSharp, radiusClarity
             )
             y0 = y1
         }
@@ -75,7 +90,7 @@ object DetailProcessor {
     }
 
     /**
-     * Runs the three stages on the strip of [src] covering rows
+     * Runs the four stages on the strip of [src] covering rows
      * [stripTop, stripBottom) and writes the finished rows
      * [writeTop, writeBottom) of that strip into [out].
      */
@@ -89,7 +104,8 @@ object DetailProcessor {
         writeBottom: Int,
         radiusColor: Int,
         radiusLuma: Int,
-        radiusSharp: Int
+        radiusSharp: Int,
+        radiusClarity: Int
     ) {
         val w = src.width
         val sh = stripBottom - stripTop
@@ -163,7 +179,33 @@ object DetailProcessor {
             denoiseChannel(b)
         }
 
-        // 3. Sharpening: unsharp mask against a small blur.
+        // 3. Clarity (v0.9): the luma's difference against a
+        // wide blur, weighted by the parabolic midtone weight
+        // 1 - (2u - 1)^2 over the normalized luma u (0 at black
+        // and white, 1 at mid gray), added equally to all three
+        // channels so only local contrast changes, not hue. A
+        // negative amount moves the midtones toward their local
+        // average instead, which softens them.
+        if (radiusClarity > 0) {
+            val amt = p.clarity / 100f * 0.9f
+            val yArr = FloatArray(n)
+            val yBlur = FloatArray(n)
+            for (i in 0 until n) {
+                yArr[i] = 0.299f * r[i] + 0.587f * g[i] + 0.114f * b[i]
+            }
+            boxBlur(yArr, yBlur, tmp, w, sh, radiusClarity)
+            for (i in 0 until n) {
+                val u = yArr[i] / 255f
+                val t = 2f * u - 1f
+                val mid = 1f - t * t
+                val delta = amt * (yArr[i] - yBlur[i]) * mid
+                r[i] += delta
+                g[i] += delta
+                b[i] += delta
+            }
+        }
+
+        // 4. Sharpening: unsharp mask against a small blur.
         if (radiusSharp > 0) {
             val amt = p.detailSharpen / 100f * 1.2f
             fun sharpenChannel(ch: FloatArray) {
