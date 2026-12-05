@@ -533,6 +533,23 @@ private fun storeColorMatrix(context: Context, uriString: String, enabled: Boole
 }
 
 /**
+ * Per-photo standard profile preference (v0.13), stored like
+ * the colour matrix preference: a development setting, not a
+ * pixel edit. Default is ON, so a RAW photo opens with the
+ * standard look; turning it off returns to the bare
+ * development. Only meaningful for RAW-developed DNGs.
+ */
+private fun loadStoredProfile(context: Context, uriString: String): Boolean {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getBoolean(prefsKey(uriString) + "_profile", true)
+}
+
+private fun storeProfile(context: Context, uriString: String, enabled: Boolean) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit().putBoolean(prefsKey(uriString) + "_profile", enabled).apply()
+}
+
+/**
  * Per-photo GainMap lens correction preference (v0.7), stored
  * next to the colour matrix preference for the same reason: it
  * is a development setting, not a pixel edit, and flipping it
@@ -1050,10 +1067,12 @@ private fun buildExportBitmap(
     workingEdited: Bitmap?,
     useColorMatrix: Boolean = true,
     useGainMap: Boolean = true,
-    localAdjustments: List<LocalAdjustment> = emptyList()
+    localAdjustments: List<LocalAdjustment> = emptyList(),
+    useProfile: Boolean = false
 ): BuiltExport {
     try {
         var full: Bitmap? = null
+        var rawDeveloped = false
         val info = loaded.dngInfo
         if (info != null && info.isUncompressedRaw) {
             val developed = DngParser.developFullResolution(
@@ -1063,6 +1082,7 @@ private fun buildExportBitmap(
             )
             if (developed != null) {
                 full = DngParser.applyOrientation(developed, info.orientation)
+                rawDeveloped = true
             }
         }
         if (full == null && info != null) {
@@ -1084,7 +1104,14 @@ private fun buildExportBitmap(
         }
         val baseFull = full
             ?: throw IllegalStateException("full-size source could not be decoded")
-        var out = ImageProcessor.apply(baseFull, params)
+        // Standard profile (v0.13): only on the RAW-developed
+        // path, matching the preview pipeline.
+        val profiledFull = if (useProfile && rawDeveloped) {
+            ProfileProcessor.apply(baseFull)
+        } else {
+            baseFull
+        }
+        var out = ImageProcessor.apply(profiledFull, params)
         if (settings.maxLongEdge > 0) {
             out = ImageProcessor.downscaleTo(out, settings.maxLongEdge)
         }
@@ -1109,9 +1136,16 @@ private fun buildExportBitmap(
     // only the from-scratch build needs them here - applying
     // them twice would double the sharpening / noise reduction
     // and re-apply every masked adjustment.
+    val fallbackBase = if (useProfile &&
+        loaded.dngInfo?.isUncompressedRaw == true && !loaded.previewMode
+    ) {
+        ProfileProcessor.apply(loaded.base)
+    } else {
+        loaded.base
+    }
     var fallback = workingEdited ?: LocalAdjustProcessor.apply(
         DetailProcessor.apply(
-            ImageProcessor.apply(loaded.base, params), params
+            ImageProcessor.apply(fallbackBase, params), params
         ),
         localAdjustments
     )
@@ -1274,6 +1308,12 @@ private fun RawLabScreen() {
     // GainMap lens correction for DNG development (v0.7), also
     // stored per photo and also a re-development setting.
     var useGainMap by remember { mutableStateOf(true) }
+    // Standard import profile (v0.13), stored per photo. The
+    // profiled copy of the base image is cached here; null
+    // means "show the bare base" (profile off, or not a
+    // RAW-developed photo).
+    var useProfile by remember { mutableStateOf(true) }
+    var profiledBase by remember { mutableStateOf<Bitmap?>(null) }
     // Export dialog: settings are persisted, the dialog is shown
     // first and the actual export runs only after "書き出す".
     var exportSettings by remember { mutableStateOf(loadExportSettings(context)) }
@@ -1474,6 +1514,8 @@ private fun RawLabScreen() {
         useColorMatrix = cmSetting
         val gmSetting = loadStoredGainMap(context, uri.toString())
         useGainMap = gmSetting
+        useProfile = loadStoredProfile(context, uri.toString())
+        profiledBase = null
         val result = withContext(Dispatchers.IO) {
             loadImage(context, uri, cmSetting, gmSetting)
         }
@@ -1498,8 +1540,27 @@ private fun RawLabScreen() {
         }
     }
 
-    LaunchedEffect(params, loaded, localAdjustments) {
-        val base = loaded?.base ?: return@LaunchedEffect
+    // Standard profile (v0.13): keep a profiled copy of the
+    // base image whenever the profile is on for a RAW-developed
+    // photo. The edit pipeline below then works on the
+    // profiled base, so the profile is the starting point of
+    // every edit (and of the before/after comparison's "after"
+    // side), never an edit itself.
+    LaunchedEffect(loaded, useProfile) {
+        val ld = loaded
+        val available = ld != null &&
+            ld.dngInfo?.isUncompressedRaw == true && !ld.previewMode
+        profiledBase = if (useProfile && available) {
+            withContext(Dispatchers.Default) {
+                ProfileProcessor.apply(ld.base)
+            }
+        } else {
+            null
+        }
+    }
+
+    LaunchedEffect(params, loaded, localAdjustments, profiledBase) {
+        val base = profiledBase ?: loaded?.base ?: return@LaunchedEffect
         if (params.isDefault() && localAdjustments.isEmpty()) {
             edited = base
             return@LaunchedEffect
@@ -1618,7 +1679,14 @@ private fun RawLabScreen() {
         }
     }
 
-    val displayed = if (showBefore) loaded?.base else edited
+    // "Before" is the unedited starting point: the profiled
+    // base when the standard profile is on (v0.13), the bare
+    // base otherwise.
+    val displayed = if (showBefore) {
+        profiledBase ?: loaded?.base
+    } else {
+        edited
+    }
 
     Column(
         modifier = Modifier
@@ -1639,7 +1707,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.12", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.13", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -2797,6 +2865,57 @@ private fun RawLabScreen() {
                             modifier = Modifier.padding(vertical = 2.dp)
                         )
                     }
+                    // Standard import profile (v0.13): the default
+                    // look applied to the RAW development before
+                    // any edit. A development setting like the
+                    // colour matrix switch, stored per photo.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "標準プロファイル",
+                            fontSize = 13.sp,
+                            color = Color(0xFFE8EAED),
+                            modifier = Modifier.width(92.dp)
+                        )
+                        Switch(
+                            checked = useProfile,
+                            enabled = cmAvailable,
+                            onCheckedChange = { checked ->
+                                useProfile = checked
+                                currentUri?.let {
+                                    storeProfile(
+                                        context, it.toString(), checked
+                                    )
+                                }
+                                status = if (checked) {
+                                    "標準プロファイルをONにしました"
+                                } else {
+                                    "標準プロファイルをOFFにしました"
+                                }
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (useProfile) "ON" else "OFF",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                    }
+                    if (cmLoaded != null && !cmAvailable) {
+                        Text(
+                            text = "標準プロファイルはDNGのRAW現像時のみ有効です" +
+                                "（プレビュー表示・JPEG/PNGはカメラ側の" +
+                                "画作りが済んでいるため使いません）",
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            color = Color(0xFF9AA0A6),
+                            modifier = Modifier.padding(vertical = 2.dp)
+                        )
+                    }
                 }
                 EditCategory.CURVE -> {
                     EditSlider(
@@ -3404,7 +3523,7 @@ private fun RawLabScreen() {
                 label = "自動",
                 selected = false,
                 onClick = {
-                    val base = loaded?.base
+                    val base = profiledBase ?: loaded?.base
                     if (base != null) {
                         scope.launch {
                             val auto = withContext(Dispatchers.Default) {
@@ -4082,6 +4201,9 @@ private fun RawLabScreen() {
                                 val colorMatrixSnapshot = useColorMatrix
                                 val gainMapSnapshot = useGainMap
                                 val localSnapshot = localAdjustments
+                                val profileSnapshot = useProfile &&
+                                    ld.dngInfo?.isUncompressedRaw == true &&
+                                    !ld.previewMode
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
                                         try {
@@ -4090,7 +4212,8 @@ private fun RawLabScreen() {
                                                 settingsSnapshot, workingSnapshot,
                                                 colorMatrixSnapshot,
                                                 gainMapSnapshot,
-                                                localSnapshot
+                                                localSnapshot,
+                                                profileSnapshot
                                             )
                                             val ok = exportImage(
                                                 context, built.bitmap,
