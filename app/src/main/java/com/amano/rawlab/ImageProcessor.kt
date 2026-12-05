@@ -2,6 +2,7 @@ package com.amano.rawlab
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import kotlinx.coroutines.CancellationException
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.log2
@@ -39,7 +40,11 @@ import kotlin.math.roundToInt
  */
 object ImageProcessor {
 
-    fun apply(src: Bitmap, p: EditParams): Bitmap {
+    fun apply(
+        src: Bitmap,
+        p: EditParams,
+        active: (() -> Boolean)? = null
+    ): Bitmap {
         val geo = applyGeometry(src, p)
         if (p.hasNoPixelEdits()) return geo
         val w = geo.width
@@ -163,6 +168,12 @@ object ImageProcessor {
         }
 
         for (i in pixels.indices) {
+            // Cooperative cancellation (v0.15): when a newer
+            // edit supersedes this render, abort within a few
+            // thousand pixels so the CPU goes to the new value.
+            if (active != null && (i and 0xFFFF) == 0 && !active()) {
+                throw CancellationException("edit superseded")
+            }
             val px = pixels[i]
             val a = (px shr 24) and 0xFF
             // Linearize.

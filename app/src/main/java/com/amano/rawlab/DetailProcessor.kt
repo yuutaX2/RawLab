@@ -1,6 +1,7 @@
 package com.amano.rawlab
 
 import android.graphics.Bitmap
+import kotlinx.coroutines.CancellationException
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -49,7 +50,11 @@ import kotlin.math.roundToInt
  */
 object DetailProcessor {
 
-    fun apply(src: Bitmap, p: EditParams): Bitmap {
+    fun apply(
+        src: Bitmap,
+        p: EditParams,
+        active: (() -> Boolean)? = null
+    ): Bitmap {
         if (p.hasNoDetailEdits()) return src
         val w = src.width
         val h = src.height
@@ -86,6 +91,10 @@ object DetailProcessor {
         val bandRows = 192
         var y0 = 0
         while (y0 < h) {
+            // Cooperative cancellation between bands (v0.15).
+            if (active != null && !active()) {
+                throw CancellationException("edit superseded")
+            }
             val y1 = minOf(y0 + bandRows, h)
             val stripTop = maxOf(0, y0 - halo)
             val stripBottom = minOf(h, y1 + halo)

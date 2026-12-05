@@ -1,6 +1,7 @@
 package com.amano.rawlab
 
 import android.graphics.Bitmap
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.hypot
@@ -323,11 +324,15 @@ fun localAdjustmentsFromJson(arr: JSONArray?): List<LocalAdjustment> {
  */
 object LocalAdjustProcessor {
 
-    fun apply(src: Bitmap, adjustments: List<LocalAdjustment>): Bitmap {
+    fun apply(
+        src: Bitmap,
+        adjustments: List<LocalAdjustment>,
+        active: (() -> Boolean)? = null
+    ): Bitmap {
         var current = src
         for (adj in adjustments) {
             if (!adj.isEffective()) continue
-            current = applyOne(current, adj)
+            current = applyOne(current, adj, active)
         }
         return current
     }
@@ -512,7 +517,11 @@ object LocalAdjustProcessor {
      * same linearization / encode LUTs, so a local adjustment
      * and the same global edit agree.
      */
-    private fun applyOne(src: Bitmap, adj: LocalAdjustment): Bitmap {
+    private fun applyOne(
+        src: Bitmap,
+        adj: LocalAdjustment,
+        active: (() -> Boolean)? = null
+    ): Bitmap {
         val w = src.width
         val h = src.height
         val mask = buildMask(adj, w, h)
@@ -543,6 +552,10 @@ object LocalAdjustProcessor {
         val satAmount = 1.0 + v.saturation / 100.0
 
         for (i in pixels.indices) {
+            // Cooperative cancellation (v0.15).
+            if (active != null && (i and 0xFFFF) == 0 && !active()) {
+                throw CancellationException("edit superseded")
+            }
             val m = mask[i]
             if (m <= 0f) continue
             val px = pixels[i]

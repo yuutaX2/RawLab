@@ -102,6 +102,7 @@ import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -1581,7 +1582,7 @@ private fun RawLabScreen() {
         val base = profiledBase ?: loaded?.base
         fastBase = if (base != null) {
             withContext(Dispatchers.Default) {
-                ImageProcessor.downscaleTo(base, 1024)
+                ImageProcessor.downscaleTo(base, 768)
             }
         } else {
             null
@@ -1594,15 +1595,16 @@ private fun RawLabScreen() {
             edited = fullBase
             return@LaunchedEffect
         }
-        // During a slider drag, render from the half-resolution
-        // base with a short debounce so the preview tracks the
-        // finger; the full-resolution render follows when the
-        // drag ends (gestureActive flips back to false and this
-        // effect re-runs). Discrete changes keep a slightly
-        // longer debounce to coalesce rapid taps.
+        // During a slider drag, render from the smaller proxy
+        // base with no debounce at all, and let the processors
+        // abort a superseded render cooperatively (v0.15), so
+        // the preview tracks the finger in near real time. The
+        // full-resolution render follows when the drag ends
+        // (gestureActive flips back to false and this effect
+        // re-runs). Discrete changes keep a short debounce to
+        // coalesce rapid taps.
         val fast = fastBase
         val base = if (gestureActive && fast != null && fast !== fullBase) {
-            delay(30)
             fast
         } else {
             delay(60)
@@ -1618,11 +1620,19 @@ private fun RawLabScreen() {
         // exist, ImageProcessor.apply is a bit-exact no-op, so
         // running the full chain is still correct.)
         val out = withContext(Dispatchers.Default) {
+            // Cooperative cancellation (v0.15): when a newer
+            // edit arrives, this render's processors abort at
+            // their next check instead of burning CPU on a
+            // stale value.
+            val activeCheck: () -> Boolean = { coroutineContext.isActive }
             LocalAdjustProcessor.apply(
                 DetailProcessor.apply(
-                    ImageProcessor.apply(base, params), params
+                    ImageProcessor.apply(base, params, activeCheck),
+                    params,
+                    activeCheck
                 ),
-                localAdjustments
+                localAdjustments,
+                activeCheck
             )
         }
         edited = out
@@ -1749,7 +1759,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.14.2", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.15", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
