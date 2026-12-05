@@ -1335,6 +1335,12 @@ private fun RawLabScreen() {
     // becomes the undo entry when the gesture ends with a
     // different value (see beginEdit / endEdit below).
     var gestureSnapshot by remember { mutableStateOf<EditParams?>(null) }
+    // True while a slider drag is in progress (v0.14.2). The
+    // edit pipeline renders from a half-resolution base during
+    // a drag so the preview tracks the finger, then re-renders
+    // at full working resolution when the drag ends.
+    var gestureActive by remember { mutableStateOf(false) }
+    var fastBase by remember { mutableStateOf<Bitmap?>(null) }
     // Preset dialog (v0.8) and its save-name dialog.
     var showPresetDialog by remember { mutableStateOf(false) }
     var showPresetNameDialog by remember { mutableStateOf(false) }
@@ -1386,9 +1392,11 @@ private fun RawLabScreen() {
      */
     fun beginEdit() {
         if (gestureSnapshot == null) gestureSnapshot = params
+        gestureActive = true
     }
 
     fun endEdit() {
+        gestureActive = false
         val snap = gestureSnapshot ?: return
         gestureSnapshot = null
         if (snap != params) {
@@ -1518,6 +1526,8 @@ private fun RawLabScreen() {
         useGainMap = gmSetting
         useProfile = loadStoredProfile(context, uri.toString())
         profiledBase = null
+        fastBase = null
+        gestureActive = false
         val result = withContext(Dispatchers.IO) {
             loadImage(context, uri, cmSetting, gmSetting)
         }
@@ -1564,13 +1574,40 @@ private fun RawLabScreen() {
         }
     }
 
-    LaunchedEffect(params, loaded, localAdjustments, profiledBase) {
-        val base = profiledBase ?: loaded?.base ?: return@LaunchedEffect
+    // Half-resolution copy of the effective base for
+    // interactive rendering (v0.14.2), rebuilt whenever the
+    // photo or the profile state changes.
+    LaunchedEffect(loaded, profiledBase) {
+        val base = profiledBase ?: loaded?.base
+        fastBase = if (base != null) {
+            withContext(Dispatchers.Default) {
+                ImageProcessor.downscaleTo(base, 1024)
+            }
+        } else {
+            null
+        }
+    }
+
+    LaunchedEffect(params, loaded, localAdjustments, profiledBase, gestureActive, fastBase) {
+        val fullBase = profiledBase ?: loaded?.base ?: return@LaunchedEffect
         if (params.isDefault() && localAdjustments.isEmpty()) {
-            edited = base
+            edited = fullBase
             return@LaunchedEffect
         }
-        delay(120)
+        // During a slider drag, render from the half-resolution
+        // base with a short debounce so the preview tracks the
+        // finger; the full-resolution render follows when the
+        // drag ends (gestureActive flips back to false and this
+        // effect re-runs). Discrete changes keep a slightly
+        // longer debounce to coalesce rapid taps.
+        val fast = fastBase
+        val base = if (gestureActive && fast != null && fast !== fullBase) {
+            delay(30)
+            fast
+        } else {
+            delay(60)
+            fullBase
+        }
         // Pixel edits first, then the spatial detail filters
         // (v0.7), then the local adjustments (v0.9). Both later
         // stages return their input unchanged when inactive -
@@ -1712,7 +1749,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.14.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.14.2", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
