@@ -149,7 +149,11 @@ private data class ExportSettings(
     // Long-edge cap in pixels; 0 means "original size".
     val maxLongEdge: Int = 0,
     // 0 = none, 1 = weak, 2 = standard, 3 = strong.
-    val sharpen: Int = 0
+    val sharpen: Int = 0,
+    // Export file name pattern (v0.9.2): 0 = base + "_RawLab_" +
+    // seq (the original naming), 1 = base name only, 2 = capture
+    // date/time + base, 3 = "RawLab_" + date/time + seq.
+    val namePattern: Int = 0
 )
 
 private fun loadExportSettings(context: Context): ExportSettings {
@@ -158,7 +162,8 @@ private fun loadExportSettings(context: Context): ExportSettings {
         jpeg = prefs.getString("format", "jpeg") != "png",
         jpegQuality = prefs.getInt("quality", 95).coerceIn(10, 100),
         maxLongEdge = prefs.getInt("maxEdge", 0),
-        sharpen = prefs.getInt("sharpen", 0).coerceIn(0, 3)
+        sharpen = prefs.getInt("sharpen", 0).coerceIn(0, 3),
+        namePattern = prefs.getInt("namePattern", 0).coerceIn(0, 3)
     )
 }
 
@@ -169,6 +174,7 @@ private fun storeExportSettings(context: Context, settings: ExportSettings) {
         .putInt("quality", settings.jpegQuality)
         .putInt("maxEdge", settings.maxLongEdge)
         .putInt("sharpen", settings.sharpen)
+        .putInt("namePattern", settings.namePattern)
         .apply()
 }
 
@@ -178,6 +184,50 @@ private fun nextExportSeq(context: Context): Int {
     val next = prefs.getInt("export_seq", 0) + 1
     prefs.edit().putInt("export_seq", next).apply()
     return next
+}
+
+/** The seq the NEXT export will use, without consuming it. */
+private fun peekExportSeq(context: Context): Int {
+    val prefs = context.getSharedPreferences(EXPORT_PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getInt("export_seq", 0) + 1
+}
+
+/**
+ * Export file name for the chosen pattern (v0.9.2). The date /
+ * time part comes from the photo's EXIF capture time when the
+ * file carries one, and falls back to the export moment.
+ * Collisions are left to MediaStore, which renames on insert.
+ */
+private fun buildExportFileName(
+    settings: ExportSettings,
+    loaded: LoadedImage,
+    seq: Int,
+    nowMillis: Long
+): String {
+    val baseName = loaded.fileName.substringBeforeLast('.', loaded.fileName)
+        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        .ifEmpty { "photo" }
+    val extension = if (settings.jpeg) "jpg" else "png"
+    val seqText = String.format(Locale.US, "%03d", seq)
+    fun dateText(): String {
+        val raw = loaded.exif?.dateTimeOriginal
+        if (raw != null) {
+            // "2026:12:04 01:06:37" -> "20261204_010637"
+            val cleaned = raw.trim()
+                .replace(":", "")
+                .replace(" ", "_")
+            if (cleaned.length >= 15) return cleaned
+        }
+        return SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+            .format(Date(nowMillis))
+    }
+    val stem = when (settings.namePattern) {
+        1 -> baseName
+        2 -> dateText() + "_" + baseName
+        3 -> "RawLab_" + dateText() + "_" + seqText
+        else -> baseName + "_RawLab_" + seqText
+    }
+    return stem + "." + extension
 }
 
 /** Normalized crop rectangle (0..1) in post-rotation image space. */
@@ -1085,10 +1135,11 @@ private fun copyExifToExport(
 
 /**
  * Writes [bitmap] to Pictures/RawLab via MediaStore, using the
- * export settings for format and JPEG quality. The file name is
- * the source file's base name plus "RawLab" and a running number;
- * if the name still collides, MediaStore renames it automatically.
- * For JPEG, EXIF is copied back from the source afterwards.
+ * export settings for format and JPEG quality. The file name
+ * follows the pattern chosen in the export settings (see
+ * buildExportFileName); if the name still collides, MediaStore
+ * renames it automatically. For JPEG, EXIF is copied back from
+ * the source afterwards.
  */
 private fun exportImage(
     context: Context,
@@ -1096,12 +1147,10 @@ private fun exportImage(
     settings: ExportSettings,
     loaded: LoadedImage
 ): Boolean {
-    val baseName = loaded.fileName.substringBeforeLast('.', loaded.fileName)
-        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        .ifEmpty { "photo" }
-    val seq = nextExportSeq(context)
-    val extension = if (settings.jpeg) "jpg" else "png"
-    val name = baseName + "_RawLab_" + String.format("%03d", seq) + "." + extension
+    val name = buildExportFileName(
+        settings, loaded, nextExportSeq(context),
+        System.currentTimeMillis()
+    )
     val values = ContentValues()
     values.put(MediaStore.Images.Media.DISPLAY_NAME, name)
     values.put(
@@ -1538,7 +1587,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.9.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.9.2", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -3705,6 +3754,47 @@ private fun RawLabScreen() {
                                     storeExportSettings(context, next)
                                 }
                             }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "ファイル名",
+                            fontSize = 12.sp,
+                            color = Color(0xFF9AA0A6)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            val nameOptions: List<Pair<String, Int>> = listOf(
+                                "名前＋連番" to 0,
+                                "元の名前のみ" to 1,
+                                "撮影日時＋名前" to 2,
+                                "日時＋連番" to 3
+                            )
+                            for ((label, pattern) in nameOptions) {
+                                ExportChip(
+                                    label,
+                                    settingsNow.namePattern == pattern
+                                ) {
+                                    val next = settingsNow.copy(
+                                        namePattern = pattern
+                                    )
+                                    exportSettings = next
+                                    storeExportSettings(context, next)
+                                }
+                            }
+                        }
+                        val ldForName = loaded
+                        if (ldForName != null) {
+                            Text(
+                                text = "例: " + buildExportFileName(
+                                    settingsNow, ldForName,
+                                    peekExportSeq(context),
+                                    System.currentTimeMillis()
+                                ),
+                                fontSize = 11.sp,
+                                color = Color(0xFF9AA0A6)
+                            )
                         }
                         val ld = loaded
                         if (ld != null && ld.previewMode) {
