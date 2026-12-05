@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -126,7 +127,10 @@ private data class LoadedImage(
     // which is the export ceiling for that file.
     val fullWidth: Int,
     val fullHeight: Int,
-    val fileName: String
+    val fileName: String,
+    // Shooting information for the info dialog (v0.9.1); null
+    // when the file carries no EXIF at all.
+    val exif: PhotoExif? = null
 ) {
     // ByteArray in a data class gets reference equality from the
     // generated equals; LoadedImage instances are never compared,
@@ -709,6 +713,78 @@ private fun orientedSize(width: Int, height: Int, orientation: Int): Pair<Int, I
     return if (orientation in 5..8) Pair(height, width) else Pair(width, height)
 }
 
+/**
+ * Shooting information for a regular (non-DNG) file, read with
+ * the framework ExifInterface (v0.9.1). Best-effort: any failure
+ * or a file without EXIF simply yields null. Less common tags
+ * are looked up by name so this does not depend on which tag
+ * constants a given Android version exposes.
+ */
+private fun photoExifFromBytes(bytes: ByteArray): PhotoExif? {
+    return try {
+        val exif = ExifInterface(ByteArrayInputStream(bytes))
+        fun dbl(tag: String): Double? {
+            val v = exif.getAttributeDouble(tag, Double.NaN)
+            return if (v.isNaN() || v == 0.0) null else v
+        }
+        val result = PhotoExif(
+            exposureTimeSec = dbl(ExifInterface.TAG_EXPOSURE_TIME),
+            fNumber = dbl(ExifInterface.TAG_F_NUMBER),
+            iso = exif.getAttributeInt("ISOSpeedRatings", 0)
+                .takeIf { it > 0 },
+            focalLengthMm = dbl(ExifInterface.TAG_FOCAL_LENGTH),
+            exposureBiasEv = exif.getAttributeDouble(
+                "ExposureBiasValue", Double.NaN
+            ).takeIf { !it.isNaN() },
+            dateTimeOriginal = exif.getAttribute(
+                ExifInterface.TAG_DATETIME_ORIGINAL
+            )?.takeIf { it.isNotBlank() },
+            lensModel = exif.getAttribute("LensModel")
+                ?.takeIf { it.isNotBlank() }
+        )
+        if (result.hasAny) result else null
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/** "1/125" for fast shutter speeds, "2.5秒" for slow ones. */
+private fun formatShutterSpeed(sec: Double): String {
+    return if (sec >= 1.0) {
+        formatDecimal(sec, 1) + "秒"
+    } else if (sec > 0.0) {
+        "1/" + (1.0 / sec).roundToInt().coerceAtLeast(1)
+    } else {
+        "-"
+    }
+}
+
+/** Decimal without trailing zeros, e.g. 1.9 -> "1.9", 24.0 -> "24". */
+private fun formatDecimal(value: Double, maxDigits: Int): String {
+    var s = String.format(Locale.US, "%." + maxDigits + "f", value)
+    if (s.contains('.')) {
+        s = s.trimEnd('0').trimEnd('.')
+    }
+    return s
+}
+
+/** Signed EV text, e.g. 0.0 -> "±0 EV", -0.333 -> "-0.3 EV". */
+private fun formatExposureBias(ev: Double): String {
+    val rounded = (ev * 10).roundToInt() / 10.0
+    return when {
+        rounded > 0.0 -> "+" + formatDecimal(rounded, 1) + " EV"
+        rounded < 0.0 -> formatDecimal(rounded, 1) + " EV"
+        else -> "±0 EV"
+    }
+}
+
+/** EXIF date/time "2026:12:04 01:06:37" -> "2026/12/04 01:06:37". */
+private fun formatExifDateTime(raw: String): String {
+    val parts = raw.trim().split(" ", limit = 2)
+    val date = parts[0].replace(':', '/')
+    return if (parts.size > 1) date + " " + parts[1] else date
+}
+
 private fun loadImage(
     context: Context,
     uri: Uri,
@@ -760,7 +836,8 @@ private fun loadImage(
                         exifOrientation = ExifInterface.ORIENTATION_NORMAL,
                         fullWidth = fullSize.first,
                         fullHeight = fullSize.second,
-                        fileName = fileName
+                        fileName = fileName,
+                        exif = info.exif
                     )
                 }
             }
@@ -787,7 +864,8 @@ private fun loadImage(
                         exifOrientation = ExifInterface.ORIENTATION_NORMAL,
                         fullWidth = fullSize.first,
                         fullHeight = fullSize.second,
-                        fileName = fileName
+                        fileName = fileName,
+                        exif = info.exif
                     )
                 }
             }
@@ -818,7 +896,8 @@ private fun loadImage(
         exifOrientation = exifOrientation,
         fullWidth = fullSize.first,
         fullHeight = fullSize.second,
-        fileName = fileName
+        fileName = fileName,
+        exif = photoExifFromBytes(bytes)
     )
 }
 
@@ -1109,6 +1188,7 @@ private fun RawLabScreen() {
     // first and the actual export runs only after "書き出す".
     var exportSettings by remember { mutableStateOf(loadExportSettings(context)) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var showInfoDialog by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var estimatedSizeText by remember { mutableStateOf("―") }
     // Recent-photos library (v0.8), shown on the start screen
@@ -1458,7 +1538,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.9", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.9.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -1474,6 +1554,12 @@ private fun RawLabScreen() {
             )
             Spacer(modifier = Modifier.weight(1f))
             if (loaded != null) {
+                TextButton(
+                    onClick = { showInfoDialog = true },
+                    enabled = !cropMode
+                ) {
+                    Text("情報")
+                }
                 TextButton(
                     onClick = { closePhoto() },
                     enabled = !cropMode
@@ -3438,6 +3524,82 @@ private fun RawLabScreen() {
                 }
             }
         }
+        }
+
+        if (showInfoDialog && loaded != null) {
+            val info = loaded!!
+            val ex = info.exif
+            AlertDialog(
+                onDismissRequest = { showInfoDialog = false },
+                title = { Text("撮影情報") },
+                text = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        @Composable
+                        fun infoRow(label: String, value: String) {
+                            Row {
+                                Text(
+                                    text = label,
+                                    fontSize = 13.sp,
+                                    color = Color(0xFF9AA0A6),
+                                    modifier = Modifier.width(96.dp)
+                                )
+                                Text(text = value, fontSize = 13.sp)
+                            }
+                        }
+                        if (info.fileName.isNotEmpty()) {
+                            infoRow("ファイル名", info.fileName)
+                        }
+                        infoRow(
+                            "画像サイズ",
+                            "" + info.fullWidth + " x " + info.fullHeight
+                        )
+                        if (info.previewMode) {
+                            infoRow("表示", "埋め込みプレビュー")
+                        }
+                        if (ex != null) {
+                            ex.dateTimeOriginal?.let {
+                                infoRow("撮影日時", formatExifDateTime(it))
+                            }
+                            ex.exposureTimeSec?.let {
+                                infoRow(
+                                    "シャッター速度",
+                                    formatShutterSpeed(it)
+                                )
+                            }
+                            ex.fNumber?.let {
+                                infoRow("絞り", "F" + formatDecimal(it, 1))
+                            }
+                            ex.iso?.let { infoRow("ISO", "" + it) }
+                            ex.focalLengthMm?.let {
+                                infoRow(
+                                    "焦点距離",
+                                    formatDecimal(it, 2) + " mm"
+                                )
+                            }
+                            ex.exposureBiasEv?.let {
+                                infoRow("露出補正", formatExposureBias(it))
+                            }
+                            ex.lensModel?.takeIf { it.isNotEmpty() }?.let {
+                                infoRow("レンズ", it)
+                            }
+                        } else {
+                            Text(
+                                text = "このファイルに撮影情報（EXIF）は" +
+                                    "含まれていません",
+                                fontSize = 13.sp,
+                                color = Color(0xFF9AA0A6)
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showInfoDialog = false }) {
+                        Text("閉じる")
+                    }
+                }
+            )
         }
 
         if (showExportDialog) {

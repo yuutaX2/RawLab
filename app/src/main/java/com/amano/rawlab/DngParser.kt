@@ -96,6 +96,28 @@ class GainMapEntry(
     }
 }
 
+/**
+ * Shooting information (EXIF) for one photo, v0.9.1. Every field
+ * is nullable: files carry only a subset, and the info dialog
+ * simply omits the missing rows. Values are kept in their natural
+ * units (seconds, mm, EV) and formatted at display time.
+ */
+data class PhotoExif(
+    val exposureTimeSec: Double? = null,
+    val fNumber: Double? = null,
+    val iso: Int? = null,
+    val focalLengthMm: Double? = null,
+    val exposureBiasEv: Double? = null,
+    val dateTimeOriginal: String? = null,
+    val lensModel: String? = null
+) {
+    val hasAny: Boolean
+        get() = exposureTimeSec != null || fNumber != null ||
+            iso != null || focalLengthMm != null ||
+            exposureBiasEv != null || dateTimeOriginal != null ||
+            !lensModel.isNullOrEmpty()
+}
+
 data class DngInfo(
     val make: String,
     val model: String,
@@ -128,7 +150,10 @@ data class DngInfo(
     // GainMap entries from OpcodeList2 (tag 51009), v0.7; null
     // when the file carries none or the blob failed the sanity
     // checks in parseGainMaps.
-    val gainMaps: List<GainMapEntry>? = null
+    val gainMaps: List<GainMapEntry>? = null,
+    // Shooting information from the EXIF IFD (v0.9.1); null when
+    // the file carries no EXIF tags at all.
+    val exif: PhotoExif? = null
 ) {
     val isUncompressedRaw: Boolean
         get() = compression == 1 && stripOffsets.isNotEmpty() && width > 0 && height > 0
@@ -351,6 +376,16 @@ object DngParser {
         var bestArea = -1L
         var previewOffset = -1L
         var previewLength = 0L
+        // EXIF shooting information (v0.9.1), first value found
+        // wins; these tags live in the EXIF IFD, which the walk
+        // reaches through the tag 34665 pointer.
+        var exifExposure: Double? = null
+        var exifFNumber: Double? = null
+        var exifIso: Int? = null
+        var exifFocal: Double? = null
+        var exifBias: Double? = null
+        var exifDateTime: String? = null
+        var exifLens: String? = null
 
         val queue = ArrayDeque<Long>()
         val visited = HashSet<Long>()
@@ -381,6 +416,44 @@ object DngParser {
                         orientation = v
                         orientationFound = true
                     }
+                }
+            }
+
+            if (exifExposure == null) {
+                ent[33434]?.let {
+                    exifExposure = entryDoubles(reader, it).firstOrNull()
+                }
+            }
+            if (exifFNumber == null) {
+                ent[33437]?.let {
+                    exifFNumber = entryDoubles(reader, it).firstOrNull()
+                }
+            }
+            if (exifIso == null) {
+                ent[34855]?.let {
+                    exifIso = entryLongs(reader, it).firstOrNull()?.toInt()
+                }
+            }
+            if (exifFocal == null) {
+                ent[37386]?.let {
+                    exifFocal = entryDoubles(reader, it).firstOrNull()
+                }
+            }
+            if (exifBias == null) {
+                ent[37380]?.let {
+                    exifBias = entryDoubles(reader, it).firstOrNull()
+                }
+            }
+            if (exifDateTime == null) {
+                ent[36867]?.let {
+                    val s = entryString(reader, bytes, it)
+                    if (s.isNotEmpty()) exifDateTime = s
+                }
+            }
+            if (exifLens == null) {
+                ent[42036]?.let {
+                    val s = entryString(reader, bytes, it)
+                    if (s.isNotEmpty()) exifLens = s
                 }
             }
 
@@ -505,13 +578,23 @@ object DngParser {
             previewLength = 0L,
             ifdCount = 0
         )
+        val photoExif = PhotoExif(
+            exposureTimeSec = exifExposure,
+            fNumber = exifFNumber,
+            iso = exifIso,
+            focalLengthMm = exifFocal,
+            exposureBiasEv = exifBias,
+            dateTimeOriginal = exifDateTime,
+            lensModel = exifLens
+        )
         return base.copy(
             make = make,
             model = model,
             previewOffset = previewOffset,
             previewLength = previewLength,
             ifdCount = ifdCount,
-            orientation = orientation
+            orientation = orientation,
+            exif = if (photoExif.hasAny) photoExif else null
         )
     }
 
