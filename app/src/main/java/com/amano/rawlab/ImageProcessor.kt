@@ -167,223 +167,230 @@ object ImageProcessor {
             return 1.0 + vignetteAmt * (ct[pxX] + rt[pxY]) * 0.5
         }
 
-        for (i in pixels.indices) {
-            // Cooperative cancellation (v0.15): when a newer
-            // edit supersedes this render, abort within a few
-            // thousand pixels so the CPU goes to the new value.
-            if (active != null && (i and 0xFFFF) == 0 && !active()) {
-                throw CancellationException("edit superseded")
-            }
-            val px = pixels[i]
-            val a = (px shr 24) and 0xFF
-            // Linearize.
-            var r = linearLut[(px shr 16) and 0xFF].toDouble()
-            var g = linearLut[(px shr 8) and 0xFF].toDouble()
-            var b = linearLut[px and 0xFF].toDouble()
-
-            // White balance (temperature / tint) in linear space.
-            r *= tempR * tintRB
-            g *= tintG
-            b *= tempB * tintRB
-
-            // Exposure: a plain multiplier, natural in linear space.
-            r *= exposureMul
-            g *= exposureMul
-            b *= exposureMul
-
-            // Whites / blacks levels.
-            r = (r - blackPoint) / levelRange
-            g = (g - blackPoint) / levelRange
-            b = (b - blackPoint) / levelRange
-
-            // Shadows / highlights, weighted by luminance.
-            val lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            val lumC = lum0.coerceIn(0.0, 1.0)
-            val shadowW = 1.0 - lumC
-            val shadowW2 = shadowW * shadowW
-            val highlightW2 = lumC * lumC
-            r += shadowAmt * shadowW2 * (1.0 - r.coerceIn(0.0, 1.0)) * 0.6 +
-                highlightAmt * highlightW2 * r.coerceIn(0.0, 1.0) * 0.6
-            g += shadowAmt * shadowW2 * (1.0 - g.coerceIn(0.0, 1.0)) * 0.6 +
-                highlightAmt * highlightW2 * g.coerceIn(0.0, 1.0) * 0.6
-            b += shadowAmt * shadowW2 * (1.0 - b.coerceIn(0.0, 1.0)) * 0.6 +
-                highlightAmt * highlightW2 * b.coerceIn(0.0, 1.0) * 0.6
-
-            // Contrast around linear middle gray.
-            r = (r - contrastPivot) * contrastFactor + contrastPivot
-            g = (g - contrastPivot) * contrastFactor + contrastPivot
-            b = (b - contrastPivot) * contrastFactor + contrastPivot
-
-            // Parametric tone curve, after contrast (v0.5). The
-            // LUT is indexed by the linear value, like encode().
-            if (curveLut != null) {
-                r = curveLut[
-                    (r.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
-                ].toDouble()
-                g = curveLut[
-                    (g.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
-                ].toDouble()
-                b = curveLut[
-                    (b.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
-                ].toDouble()
-            }
-
-            // Dehaze (v0.9): the dark-point stretch / haze lift
-            // described above, applied per channel after the
-            // tone curve. Skipped entirely at a 0 slider.
-            if (dehazeT > 0.0) {
-                val denom = 1.0 - dehazeDark
-                r = (r - dehazeDark) / denom
-                g = (g - dehazeDark) / denom
-                b = (b - dehazeDark) / denom
-            } else if (dehazeT < 0.0) {
-                val keep = 1.0 - dehazeLift
-                r = r * keep + 0.18 * dehazeLift
-                g = g * keep + 0.18 * dehazeLift
-                b = b * keep + 0.18 * dehazeLift
-            }
-
-            // Saturation and vibrance (vibrance spares already-saturated pixels).
-            // Dehaze couples into the saturation amount: positive
-            // dehaze restores colour (up to +0.30 of amount),
-            // negative dehaze washes it out symmetrically.
-            val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            val maxCh = maxOf(r, g, b)
-            val minCh = minOf(r, g, b)
-            val satNow = if (maxCh <= 0.0) 0.0 else (maxCh - minCh) / maxCh
-            val amount = 1.0 + satBase + dehazeT * 0.30 +
-                vibBase * (1.0 - satNow)
-            r = lum + (r - lum) * amount
-            g = lum + (g - lum) * amount
-            b = lum + (b - lum) * amount
-
-            if (!hslActive && !gradingActive) {
-                if (vignetteActive) {
-                    val vf = vignetteFactor(i)
-                    pixels[i] = (a shl 24) or
-                        ((encode(r) * vf).roundToInt()
-                            .coerceIn(0, 255) shl 16) or
-                        ((encode(g) * vf).roundToInt()
-                            .coerceIn(0, 255) shl 8) or
-                        (encode(b) * vf).roundToInt().coerceIn(0, 255)
-                } else {
-                    pixels[i] = (a shl 24) or (encode(r) shl 16) or
-                        (encode(g) shl 8) or encode(b)
+        // The per-pixel body, factored into a range so it
+        // can run split across CPU cores (v0.16). Every pixel
+        // is independent (all shared inputs are read-only
+        // LUTs and factors), so the bands cannot interfere.
+        val processRange = { from: Int, until: Int ->
+            for (i in from until until) {
+                // Cooperative cancellation (v0.15): when a newer
+                // edit supersedes this render, abort within a few
+                // thousand pixels so the CPU goes to the new value.
+                if (active != null && (i and 0xFFFF) == 0 && !active()) {
+                    throw CancellationException("edit superseded")
                 }
-            } else {
-                // HSL mixer and colour grading (v0.6) work on the
-                // gamma-encoded values, i.e. exactly the bytes
-                // encode() would produce, as 0..1 doubles.
-                var gr = encode(r) / 255.0
-                var gg = encode(g) / 255.0
-                var gb = encode(b) / 255.0
-                // RGB -> HSL.
-                val cmax = maxOf(gr, gg, gb)
-                val cmin = minOf(gr, gg, gb)
-                val cdiff = cmax - cmin
-                var hh = 0.0
-                var ss = 0.0
-                var ll = (cmax + cmin) / 2.0
-                if (cdiff > 0.0) {
-                    ss = if (ll > 0.5) {
-                        cdiff / (2.0 - cmax - cmin)
+                val px = pixels[i]
+                val a = (px shr 24) and 0xFF
+                // Linearize.
+                var r = linearLut[(px shr 16) and 0xFF].toDouble()
+                var g = linearLut[(px shr 8) and 0xFF].toDouble()
+                var b = linearLut[px and 0xFF].toDouble()
+
+                // White balance (temperature / tint) in linear space.
+                r *= tempR * tintRB
+                g *= tintG
+                b *= tempB * tintRB
+
+                // Exposure: a plain multiplier, natural in linear space.
+                r *= exposureMul
+                g *= exposureMul
+                b *= exposureMul
+
+                // Whites / blacks levels.
+                r = (r - blackPoint) / levelRange
+                g = (g - blackPoint) / levelRange
+                b = (b - blackPoint) / levelRange
+
+                // Shadows / highlights, weighted by luminance.
+                val lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                val lumC = lum0.coerceIn(0.0, 1.0)
+                val shadowW = 1.0 - lumC
+                val shadowW2 = shadowW * shadowW
+                val highlightW2 = lumC * lumC
+                r += shadowAmt * shadowW2 * (1.0 - r.coerceIn(0.0, 1.0)) * 0.6 +
+                    highlightAmt * highlightW2 * r.coerceIn(0.0, 1.0) * 0.6
+                g += shadowAmt * shadowW2 * (1.0 - g.coerceIn(0.0, 1.0)) * 0.6 +
+                    highlightAmt * highlightW2 * g.coerceIn(0.0, 1.0) * 0.6
+                b += shadowAmt * shadowW2 * (1.0 - b.coerceIn(0.0, 1.0)) * 0.6 +
+                    highlightAmt * highlightW2 * b.coerceIn(0.0, 1.0) * 0.6
+
+                // Contrast around linear middle gray.
+                r = (r - contrastPivot) * contrastFactor + contrastPivot
+                g = (g - contrastPivot) * contrastFactor + contrastPivot
+                b = (b - contrastPivot) * contrastFactor + contrastPivot
+
+                // Parametric tone curve, after contrast (v0.5). The
+                // LUT is indexed by the linear value, like encode().
+                if (curveLut != null) {
+                    r = curveLut[
+                        (r.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
+                    ].toDouble()
+                    g = curveLut[
+                        (g.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
+                    ].toDouble()
+                    b = curveLut[
+                        (b.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
+                    ].toDouble()
+                }
+
+                // Dehaze (v0.9): the dark-point stretch / haze lift
+                // described above, applied per channel after the
+                // tone curve. Skipped entirely at a 0 slider.
+                if (dehazeT > 0.0) {
+                    val denom = 1.0 - dehazeDark
+                    r = (r - dehazeDark) / denom
+                    g = (g - dehazeDark) / denom
+                    b = (b - dehazeDark) / denom
+                } else if (dehazeT < 0.0) {
+                    val keep = 1.0 - dehazeLift
+                    r = r * keep + 0.18 * dehazeLift
+                    g = g * keep + 0.18 * dehazeLift
+                    b = b * keep + 0.18 * dehazeLift
+                }
+
+                // Saturation and vibrance (vibrance spares already-saturated pixels).
+                // Dehaze couples into the saturation amount: positive
+                // dehaze restores colour (up to +0.30 of amount),
+                // negative dehaze washes it out symmetrically.
+                val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                val maxCh = maxOf(r, g, b)
+                val minCh = minOf(r, g, b)
+                val satNow = if (maxCh <= 0.0) 0.0 else (maxCh - minCh) / maxCh
+                val amount = 1.0 + satBase + dehazeT * 0.30 +
+                    vibBase * (1.0 - satNow)
+                r = lum + (r - lum) * amount
+                g = lum + (g - lum) * amount
+                b = lum + (b - lum) * amount
+
+                if (!hslActive && !gradingActive) {
+                    if (vignetteActive) {
+                        val vf = vignetteFactor(i)
+                        pixels[i] = (a shl 24) or
+                            ((encode(r) * vf).roundToInt()
+                                .coerceIn(0, 255) shl 16) or
+                            ((encode(g) * vf).roundToInt()
+                                .coerceIn(0, 255) shl 8) or
+                            (encode(b) * vf).roundToInt().coerceIn(0, 255)
                     } else {
-                        cdiff / (cmax + cmin)
+                        pixels[i] = (a shl 24) or (encode(r) shl 16) or
+                            (encode(g) shl 8) or encode(b)
                     }
-                    hh = when (cmax) {
-                        gr -> 60.0 * ((gg - gb) / cdiff +
-                            if (gg < gb) 6.0 else 0.0)
-                        gg -> 60.0 * ((gb - gr) / cdiff + 2.0)
-                        else -> 60.0 * ((gr - gg) / cdiff + 4.0)
-                    }
-                }
-                // HSL colour mixer: the pixel's hue falls between
-                // two band centers and the band weights split
-                // linearly between them (see hslBandWeights), so
-                // neighbouring bands blend smoothly. Achromatic
-                // pixels (ss == 0) are left alone entirely, as a
-                // mixer has no hue to act on there.
-                if (hslActive && ss > 0.0) {
-                    val weights = hslBandWeights(hh)
-                    var hueMix = 0.0
-                    var satMix = 0.0
-                    var lumMix = 0.0
-                    for (k in 0 until 8) {
-                        hueMix += weights[k] * hslHueAdj[k]
-                        satMix += weights[k] * hslSatAdj[k]
-                        lumMix += weights[k] * hslLumAdj[k]
-                    }
-                    // Hue slider +/-100 maps to a +/-30 degree
-                    // shift; saturation scales multiplicatively;
-                    // luminance shifts by up to +/-0.25.
-                    hh = (hh + hueMix * 30.0 + 360.0) % 360.0
-                    ss = (ss * (1.0 + satMix)).coerceIn(0.0, 1.0)
-                    ll = (ll + lumMix * 0.25).coerceIn(0.0, 1.0)
-                }
-                // Colour grading: each tonal range pulls the
-                // pixel's hue toward its target hue and raises
-                // saturation, weighted by a Gaussian over the
-                // lightness. Lightness itself is never touched,
-                // and achromatic pixels DO take on colour (that
-                // is the point of grading), starting from the
-                // range's hue.
-                if (gradingActive) {
-                    for (range in 0 until 3) {
-                        val rangeSat = gradeSat[range]
-                        if (rangeSat <= 0.0) continue
-                        val center = when (range) {
-                            0 -> 0.0
-                            1 -> 0.5
-                            else -> 1.0
-                        }
-                        val sigma = if (range == 1) 0.32 else 0.38
-                        val dist = (ll - center) / sigma
-                        val weight = exp(-0.5 * dist * dist)
-                        val strength = weight * rangeSat / 100.0
-                        if (strength <= 0.0) continue
-                        if (ss <= 0.0) {
-                            hh = gradeHue[range]
-                            ss = (strength * 0.6).coerceIn(0.0, 1.0)
+                } else {
+                    // HSL mixer and colour grading (v0.6) work on the
+                    // gamma-encoded values, i.e. exactly the bytes
+                    // encode() would produce, as 0..1 doubles.
+                    var gr = encode(r) / 255.0
+                    var gg = encode(g) / 255.0
+                    var gb = encode(b) / 255.0
+                    // RGB -> HSL.
+                    val cmax = maxOf(gr, gg, gb)
+                    val cmin = minOf(gr, gg, gb)
+                    val cdiff = cmax - cmin
+                    var hh = 0.0
+                    var ss = 0.0
+                    var ll = (cmax + cmin) / 2.0
+                    if (cdiff > 0.0) {
+                        ss = if (ll > 0.5) {
+                            cdiff / (2.0 - cmax - cmin)
                         } else {
-                            var dh = gradeHue[range] - hh
-                            dh = (dh + 540.0) % 360.0 - 180.0
-                            hh = (hh + dh * strength * 0.75 + 360.0) % 360.0
-                            ss = (ss + (1.0 - ss) * strength * 0.85)
-                                .coerceIn(0.0, 1.0)
+                            cdiff / (cmax + cmin)
+                        }
+                        hh = when (cmax) {
+                            gr -> 60.0 * ((gg - gb) / cdiff +
+                                if (gg < gb) 6.0 else 0.0)
+                            gg -> 60.0 * ((gb - gr) / cdiff + 2.0)
+                            else -> 60.0 * ((gr - gg) / cdiff + 4.0)
                         }
                     }
-                }
-                // HSL -> RGB.
-                if (ss <= 0.0) {
-                    gr = ll
-                    gg = ll
-                    gb = ll
-                } else {
-                    val q = if (ll < 0.5) {
-                        ll * (1.0 + ss)
-                    } else {
-                        ll + ss - ll * ss
+                    // HSL colour mixer: the pixel's hue falls between
+                    // two band centers and the band weights split
+                    // linearly between them (see hslBandWeights), so
+                    // neighbouring bands blend smoothly. Achromatic
+                    // pixels (ss == 0) are left alone entirely, as a
+                    // mixer has no hue to act on there.
+                    if (hslActive && ss > 0.0) {
+                        val weights = hslBandWeights(hh)
+                        var hueMix = 0.0
+                        var satMix = 0.0
+                        var lumMix = 0.0
+                        for (k in 0 until 8) {
+                            hueMix += weights[k] * hslHueAdj[k]
+                            satMix += weights[k] * hslSatAdj[k]
+                            lumMix += weights[k] * hslLumAdj[k]
+                        }
+                        // Hue slider +/-100 maps to a +/-30 degree
+                        // shift; saturation scales multiplicatively;
+                        // luminance shifts by up to +/-0.25.
+                        hh = (hh + hueMix * 30.0 + 360.0) % 360.0
+                        ss = (ss * (1.0 + satMix)).coerceIn(0.0, 1.0)
+                        ll = (ll + lumMix * 0.25).coerceIn(0.0, 1.0)
                     }
-                    val p2 = 2.0 * ll - q
-                    val hn = hh / 360.0
-                    gr = hueChannel(p2, q, hn + 1.0 / 3.0)
-                    gg = hueChannel(p2, q, hn)
-                    gb = hueChannel(p2, q, hn - 1.0 / 3.0)
+                    // Colour grading: each tonal range pulls the
+                    // pixel's hue toward its target hue and raises
+                    // saturation, weighted by a Gaussian over the
+                    // lightness. Lightness itself is never touched,
+                    // and achromatic pixels DO take on colour (that
+                    // is the point of grading), starting from the
+                    // range's hue.
+                    if (gradingActive) {
+                        for (range in 0 until 3) {
+                            val rangeSat = gradeSat[range]
+                            if (rangeSat <= 0.0) continue
+                            val center = when (range) {
+                                0 -> 0.0
+                                1 -> 0.5
+                                else -> 1.0
+                            }
+                            val sigma = if (range == 1) 0.32 else 0.38
+                            val dist = (ll - center) / sigma
+                            val weight = exp(-0.5 * dist * dist)
+                            val strength = weight * rangeSat / 100.0
+                            if (strength <= 0.0) continue
+                            if (ss <= 0.0) {
+                                hh = gradeHue[range]
+                                ss = (strength * 0.6).coerceIn(0.0, 1.0)
+                            } else {
+                                var dh = gradeHue[range] - hh
+                                dh = (dh + 540.0) % 360.0 - 180.0
+                                hh = (hh + dh * strength * 0.75 + 360.0) % 360.0
+                                ss = (ss + (1.0 - ss) * strength * 0.85)
+                                    .coerceIn(0.0, 1.0)
+                            }
+                        }
+                    }
+                    // HSL -> RGB.
+                    if (ss <= 0.0) {
+                        gr = ll
+                        gg = ll
+                        gb = ll
+                    } else {
+                        val q = if (ll < 0.5) {
+                            ll * (1.0 + ss)
+                        } else {
+                            ll + ss - ll * ss
+                        }
+                        val p2 = 2.0 * ll - q
+                        val hn = hh / 360.0
+                        gr = hueChannel(p2, q, hn + 1.0 / 3.0)
+                        gg = hueChannel(p2, q, hn)
+                        gb = hueChannel(p2, q, hn - 1.0 / 3.0)
+                    }
+                    // Manual vignette (v0.7) is the last step, so
+                    // it scales the mixer's / grading's output too.
+                    if (vignetteActive) {
+                        val vf = vignetteFactor(i)
+                        gr *= vf
+                        gg *= vf
+                        gb *= vf
+                    }
+                    pixels[i] = (a shl 24) or
+                        ((gr * 255.0).roundToInt().coerceIn(0, 255) shl 16) or
+                        ((gg * 255.0).roundToInt().coerceIn(0, 255) shl 8) or
+                        (gb * 255.0).roundToInt().coerceIn(0, 255)
                 }
-                // Manual vignette (v0.7) is the last step, so
-                // it scales the mixer's / grading's output too.
-                if (vignetteActive) {
-                    val vf = vignetteFactor(i)
-                    gr *= vf
-                    gg *= vf
-                    gb *= vf
-                }
-                pixels[i] = (a shl 24) or
-                    ((gr * 255.0).roundToInt().coerceIn(0, 255) shl 16) or
-                    ((gg * 255.0).roundToInt().coerceIn(0, 255) shl 8) or
-                    (gb * 255.0).roundToInt().coerceIn(0, 255)
             }
         }
+        ParallelRunner.runRanges(pixels.size, processRange)
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out

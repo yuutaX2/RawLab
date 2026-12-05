@@ -1759,7 +1759,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.15", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.16", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,

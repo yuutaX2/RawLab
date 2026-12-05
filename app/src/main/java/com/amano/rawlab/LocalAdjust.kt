@@ -551,70 +551,76 @@ object LocalAdjustProcessor {
         val contrastPivot = 0.18
         val satAmount = 1.0 + v.saturation / 100.0
 
-        for (i in pixels.indices) {
-            // Cooperative cancellation (v0.15).
-            if (active != null && (i and 0xFFFF) == 0 && !active()) {
-                throw CancellationException("edit superseded")
+        // Per-pixel body factored into a range for the
+        // shared parallel runner (v0.16); pixels are
+        // independent (the mask is read-only).
+        val processRange = { from: Int, until: Int ->
+            for (i in from until until) {
+                // Cooperative cancellation (v0.15).
+                if (active != null && (i and 0xFFFF) == 0 && !active()) {
+                    throw CancellationException("edit superseded")
+                }
+                val m = mask[i]
+                if (m <= 0f) continue
+                val px = pixels[i]
+                val a = (px shr 24) and 0xFF
+                val baseR = (px shr 16) and 0xFF
+                val baseG = (px shr 8) and 0xFF
+                val baseB = px and 0xFF
+
+                var r = linearLut[baseR].toDouble()
+                var g = linearLut[baseG].toDouble()
+                var b = linearLut[baseB].toDouble()
+
+                // White balance (temperature only; a local
+                // adjustment has no tint slider).
+                r *= tempR
+                b *= tempB
+
+                // Exposure.
+                r *= exposureMul
+                g *= exposureMul
+                b *= exposureMul
+
+                // Shadows / highlights, weighted by luminance -
+                // the same formula as ImageProcessor.
+                val lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                val lumC = lum0.coerceIn(0.0, 1.0)
+                val shadowW = 1.0 - lumC
+                val shadowW2 = shadowW * shadowW
+                val highlightW2 = lumC * lumC
+                r += shadowAmt * shadowW2 * (1.0 - r.coerceIn(0.0, 1.0)) * 0.6 +
+                    highlightAmt * highlightW2 * r.coerceIn(0.0, 1.0) * 0.6
+                g += shadowAmt * shadowW2 * (1.0 - g.coerceIn(0.0, 1.0)) * 0.6 +
+                    highlightAmt * highlightW2 * g.coerceIn(0.0, 1.0) * 0.6
+                b += shadowAmt * shadowW2 * (1.0 - b.coerceIn(0.0, 1.0)) * 0.6 +
+                    highlightAmt * highlightW2 * b.coerceIn(0.0, 1.0) * 0.6
+
+                // Contrast around linear middle gray.
+                r = (r - contrastPivot) * contrastFactor + contrastPivot
+                g = (g - contrastPivot) * contrastFactor + contrastPivot
+                b = (b - contrastPivot) * contrastFactor + contrastPivot
+
+                // Saturation.
+                val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                r = lum + (r - lum) * satAmount
+                g = lum + (g - lum) * satAmount
+                b = lum + (b - lum) * satAmount
+
+                val adjR = encode(r)
+                val adjG = encode(g)
+                val adjB = encode(b)
+                val md = m.toDouble()
+                val outR = (baseR + md * (adjR - baseR)).roundToInt()
+                    .coerceIn(0, 255)
+                val outG = (baseG + md * (adjG - baseG)).roundToInt()
+                    .coerceIn(0, 255)
+                val outB = (baseB + md * (adjB - baseB)).roundToInt()
+                    .coerceIn(0, 255)
+                pixels[i] = (a shl 24) or (outR shl 16) or (outG shl 8) or outB
             }
-            val m = mask[i]
-            if (m <= 0f) continue
-            val px = pixels[i]
-            val a = (px shr 24) and 0xFF
-            val baseR = (px shr 16) and 0xFF
-            val baseG = (px shr 8) and 0xFF
-            val baseB = px and 0xFF
-
-            var r = linearLut[baseR].toDouble()
-            var g = linearLut[baseG].toDouble()
-            var b = linearLut[baseB].toDouble()
-
-            // White balance (temperature only; a local
-            // adjustment has no tint slider).
-            r *= tempR
-            b *= tempB
-
-            // Exposure.
-            r *= exposureMul
-            g *= exposureMul
-            b *= exposureMul
-
-            // Shadows / highlights, weighted by luminance -
-            // the same formula as ImageProcessor.
-            val lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            val lumC = lum0.coerceIn(0.0, 1.0)
-            val shadowW = 1.0 - lumC
-            val shadowW2 = shadowW * shadowW
-            val highlightW2 = lumC * lumC
-            r += shadowAmt * shadowW2 * (1.0 - r.coerceIn(0.0, 1.0)) * 0.6 +
-                highlightAmt * highlightW2 * r.coerceIn(0.0, 1.0) * 0.6
-            g += shadowAmt * shadowW2 * (1.0 - g.coerceIn(0.0, 1.0)) * 0.6 +
-                highlightAmt * highlightW2 * g.coerceIn(0.0, 1.0) * 0.6
-            b += shadowAmt * shadowW2 * (1.0 - b.coerceIn(0.0, 1.0)) * 0.6 +
-                highlightAmt * highlightW2 * b.coerceIn(0.0, 1.0) * 0.6
-
-            // Contrast around linear middle gray.
-            r = (r - contrastPivot) * contrastFactor + contrastPivot
-            g = (g - contrastPivot) * contrastFactor + contrastPivot
-            b = (b - contrastPivot) * contrastFactor + contrastPivot
-
-            // Saturation.
-            val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            r = lum + (r - lum) * satAmount
-            g = lum + (g - lum) * satAmount
-            b = lum + (b - lum) * satAmount
-
-            val adjR = encode(r)
-            val adjG = encode(g)
-            val adjB = encode(b)
-            val md = m.toDouble()
-            val outR = (baseR + md * (adjR - baseR)).roundToInt()
-                .coerceIn(0, 255)
-            val outG = (baseG + md * (adjG - baseG)).roundToInt()
-                .coerceIn(0, 255)
-            val outB = (baseB + md * (adjB - baseB)).roundToInt()
-                .coerceIn(0, 255)
-            pixels[i] = (a shl 24) or (outR shl 16) or (outG shl 8) or outB
         }
+        ParallelRunner.runRanges(pixels.size, processRange)
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
