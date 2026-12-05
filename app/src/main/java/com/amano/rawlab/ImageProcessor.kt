@@ -638,7 +638,7 @@ object ImageProcessor {
      * - Shadows: lifted when the dark end (5th percentile) is
      *   crushed near black, up to +70.
      * - Highlights: pulled down when the bright end (95th
-     *   percentile) sits at the clipping point, down to -70.
+     *   percentile) sits at the clipping point, down to -55.
      * - Contrast: raised when the p5..p95 spread is narrow
      *   (a flat, hazy shot), lowered slightly when it is very
      *   wide already.
@@ -651,7 +651,7 @@ object ImageProcessor {
      *   not-too-colourful pixels, solved back through the
      *   app's own temperature / tint gain model (R = 1.6^t *
      *   1.18^u, G = 0.72^u, B = 0.55^t * 1.18^u) and applied
-     *   at 80% strength, clamped to +/-70 on both sliders so
+     *   at 75% strength, clamped to +/-60 on both sliders so
      *   a strongly coloured scene is not neutralised flat.
      *
      * Returns an EditParams with only those fields set; the
@@ -720,30 +720,39 @@ object ImageProcessor {
         val p5 = percentile(0.05)
         val p95 = percentile(0.95)
         val p99 = percentile(0.99)
+        // Strengths retuned in v0.16.1: the first tuning read as
+        // "extreme" on real scenes - the point stretches and the
+        // contrast compounded with the standard profile into
+        // crushed blacks and glaring whites. Everything is now
+        // applied at a reduced strength with tighter clamps,
+        // and the shadow lift starts a little earlier so a
+        // large dark area keeps some detail instead of going
+        // pitch black.
         val exposure = if (median > 0) {
-            log2(118.0 / median.toDouble()).toFloat().coerceIn(-1.5f, 1.5f)
+            (log2(112.0 / median.toDouble()) * 0.8).toFloat()
+                .coerceIn(-1.2f, 1.2f)
         } else {
-            // More than half of the sample is pure black; give the
-            // maximum lift rather than dividing by zero.
-            1.5f
+            // More than half of the sample is pure black; give
+            // a strong lift rather than dividing by zero.
+            1.2f
         }
-        val shadows = ((30 - p5) * 1.5).toFloat().coerceIn(0f, 70f)
-        val highlights = (-(p95 - 235) * 2.0).toFloat().coerceIn(-70f, 0f)
+        val shadows = ((36 - p5) * 1.1).toFloat().coerceIn(0f, 60f)
+        val highlights = (-(p95 - 230) * 1.3).toFloat().coerceIn(-55f, 0f)
         val spread = p95 - p5
-        val contrast = ((190 - spread) * 0.22).toFloat().coerceIn(-15f, 35f)
-        val blacks = if (p1 > 14) {
-            (-(p1 - 14) * 0.9).toFloat().coerceIn(-45f, 0f)
+        val contrast = ((185 - spread) * 0.15).toFloat().coerceIn(-10f, 25f)
+        val blacks = if (p1 > 12) {
+            (-(p1 - 12) * 0.5).toFloat().coerceIn(-25f, 0f)
         } else {
             0f
         }
-        val whites = if (p99 < 240) {
-            ((240 - p99) * 0.9).toFloat().coerceIn(0f, 45f)
+        val whites = if (p99 < 238) {
+            ((238 - p99) * 0.5).toFloat().coerceIn(0f, 25f)
         } else {
             0f
         }
         val avgSat = if (satCount > 0) satSum / satCount else 0.0
         val vibrance = if (avgSat < 0.16) {
-            ((0.16 - avgSat) * 160.0).toFloat().coerceIn(0f, 30f)
+            ((0.16 - avgSat) * 160.0).toFloat().coerceIn(0f, 25f)
         } else {
             0f
         }
@@ -764,12 +773,12 @@ object ImageProcessor {
                 val lnTintSpan = ln(1.18 / 0.72)
                 val tSolved = (lnRg - lnBg) / lnTempSpan
                 val uSolved = (lnRg - tSolved * ln(1.6)) / lnTintSpan
-                // 80% strength: a full neutralisation often
+                // 75% strength: a full neutralisation often
                 // looks sterile on real scenes.
-                temperature = (tSolved * 0.8 * 100.0).toFloat()
-                    .coerceIn(-70f, 70f)
-                tint = (uSolved * 0.8 * 100.0).toFloat()
-                    .coerceIn(-70f, 70f)
+                temperature = (tSolved * 0.75 * 100.0).toFloat()
+                    .coerceIn(-60f, 60f)
+                tint = (uSolved * 0.75 * 100.0).toFloat()
+                    .coerceIn(-60f, 60f)
             }
         }
         return EditParams(
