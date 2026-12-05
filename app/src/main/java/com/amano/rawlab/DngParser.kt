@@ -1158,6 +1158,26 @@ object DngParser {
             var r = rawR[i] * gainR
             var g = rawG[i] * gainG
             var b = rawB[i] * gainB
+            // Highlight desaturation (v0.8.1): pixels whose
+            // white-balanced values exceed 1.0 come from sensor
+            // channels that clipped unevenly, so their ratios no
+            // longer describe the scene colour. Blending them
+            // partway toward their own average - by the fraction
+            // of the maximum that overflows - keeps saturated
+            // colours from shifting hue when the conversion
+            // matrix (which has negative coefficients) and the
+            // per-channel hard clip below would otherwise sink
+            // one channel and tint neutrals magenta. Pixels at
+            // or below 1.0 are left untouched, bit-exact. The
+            // same block lives in developFullResolution.
+            val maxCh = maxOf(r, g, b)
+            if (maxCh > 1.0) {
+                val blend = (maxCh - 1.0) / maxCh
+                val avg = (r + g + b) / 3.0
+                r += (avg - r) * blend
+                g += (avg - g) * blend
+                b += (avg - b) * blend
+            }
             if (conv != null) {
                 val nr = conv[0] * r + conv[1] * g + conv[2] * b
                 val ng = conv[3] * r + conv[4] * g + conv[5] * b
@@ -1351,6 +1371,23 @@ object DngParser {
                     r *= gainR
                     g *= gainG
                     b *= gainB
+                    // Highlight desaturation (v0.8.1), identical
+                    // to the block in developUncompressed: pixels
+                    // whose white-balanced maximum exceeds 1.0
+                    // are blended toward their channel average by
+                    // the overflowing fraction, so unevenly
+                    // clipped sensor channels cannot tint
+                    // highlights magenta through the conversion
+                    // matrix and the hard clip below. Pixels at
+                    // or below 1.0 stay bit-exact.
+                    val maxCh = maxOf(r, g, b)
+                    if (maxCh > 1.0) {
+                        val blend = (maxCh - 1.0) / maxCh
+                        val avg = (r + g + b) / 3.0
+                        r += (avg - r) * blend
+                        g += (avg - g) * blend
+                        b += (avg - b) * blend
+                    }
                     if (conv != null) {
                         val nr = conv[0] * r + conv[1] * g + conv[2] * b
                         val ng = conv[3] * r + conv[4] * g + conv[5] * b
