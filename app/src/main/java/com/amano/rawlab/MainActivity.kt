@@ -1639,7 +1639,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.11", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.12", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -2942,6 +2942,40 @@ private fun RawLabScreen() {
                     // pixel edits, in the order colour NR -> luma
                     // NR -> clarity -> sharpen there regardless of
                     // this display order.
+                    TextButton(
+                        onClick = {
+                            val base = loaded?.base
+                            if (base != null) {
+                                scope.launch {
+                                    val est = withContext(Dispatchers.Default) {
+                                        DetailProcessor.estimateColorNoise(base)
+                                    }
+                                    if (est.suggested <= 0f) {
+                                        status = "目立つカラーノイズは" +
+                                            "検出されませんでした"
+                                    } else {
+                                        applyCommitted(
+                                            params.copy(
+                                                detailNoiseColor = est.suggested,
+                                                detailNoiseLuma = maxOf(
+                                                    params.detailNoiseLuma,
+                                                    est.suggested * 0.4f
+                                                )
+                                            )
+                                        )
+                                        status = String.format(
+                                            "カラーノイズを検出（σ %.1f）→ " +
+                                                "カラーノイズ低減 %.0f に" +
+                                                "設定しました",
+                                            est.sigma, est.suggested
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    ) {
+                        Text("カラーノイズを自動で取る")
+                    }
                     EditSlider(
                         "明瞭度", params.clarity, -100f, 100f, "%.0f",
                         onReset = { params = params.copy(clarity = 0f) }
@@ -2969,8 +3003,11 @@ private fun RawLabScreen() {
                     Text(
                         text = "ノイズ低減は色のムラ（カラー）と明るさのザラつき" +
                             "（輝度）を別々に抑えます。輝度側は輪郭を残すよう" +
-                            "に効きます。明瞭度は中間調だけの局所コントラスト" +
-                            "で、マイナスで柔らかくなります",
+                            "に効きます。カラー側は暗い部分に強く、色の濃い" +
+                            "部分には弱く効くので、被写体の色は残ります。" +
+                            "「カラーノイズを自動で取る」は写真からノイズの" +
+                            "量を測って強さを決めます。明瞭度は中間調だけの" +
+                            "局所コントラストで、マイナスで柔らかくなります",
                         fontSize = 11.sp,
                         lineHeight = 14.sp,
                         color = Color(0xFF9AA0A6),

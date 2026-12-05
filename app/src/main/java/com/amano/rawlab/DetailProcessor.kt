@@ -14,6 +14,12 @@ import kotlin.math.roundToInt
  * 1. Colour NR: only the chroma (channel minus luma) is box
  *    blurred and mixed back, so the luma of every pixel is
  *    preserved exactly and only colour blotches are smoothed.
+ *    Strengthened in v0.12: the blur radius grows with the
+ *    slider, the mix is weighted per pixel (stronger in the
+ *    shadows, where colour noise is most visible, and weaker
+ *    on strongly saturated pixels, which are usually real
+ *    colour detail), and high strengths run a second pass so
+ *    wide blotches are reached too.
  * 2. Luma NR: a box blur mixed in per pixel with an
  *    edge-protection weight - where the blurred luma differs a
  *    lot from the original (an edge), the mix tends to 0 and
@@ -49,8 +55,11 @@ object DetailProcessor {
         val h = src.height
         if (w < 3 || h < 3) return src
         val scale = maxOf(w, h) / 2048.0
+        // Colour NR radius grows with the slider (v0.12): wide
+        // colour blotches need a wider blur than fine speckle.
         val radiusColor = if (p.detailNoiseColor > 0f) {
-            (2.0 * scale).roundToInt().coerceIn(1, 8)
+            ((2.0 + 4.0 * p.detailNoiseColor / 100.0) * scale)
+                .roundToInt().coerceIn(1, 12)
         } else {
             0
         }
@@ -129,22 +138,46 @@ object DetailProcessor {
         // red against luma) are blurred and mixed, then green is
         // rebuilt from the untouched luma and the new red/blue,
         // which keeps every pixel's luma exact.
+        //
+        // v0.12: the mix weight is per pixel - stronger in the
+        // shadows (darkW 1.3 at black down to 0.7 at white) and
+        // weaker on strongly saturated pixels (satGuard halves
+        // the weight at |chroma| 70 and quarters it at 140), so
+        // real colour detail survives while the random speckle
+        // in flat, dark areas is smoothed. High strengths run a
+        // second, gentler pass over the already-mixed chroma so
+        // wide blotches are reached as well.
         if (radiusColor > 0) {
             val amt = p.detailNoiseColor / 100f * 0.9f
+            val passes = if (p.detailNoiseColor >= 50f) 2 else 1
             val yArr = FloatArray(n)
             val chroma = FloatArray(n)
             for (i in 0 until n) {
                 yArr[i] = 0.299f * r[i] + 0.587f * g[i] + 0.114f * b[i]
             }
+            fun mixChroma(passFactor: Float) {
+                boxBlur(chroma, blur, tmp, w, sh, radiusColor)
+                for (i in 0 until n) {
+                    val darkW = 1.3f - 0.6f * (yArr[i] / 255f)
+                    val c = chroma[i]
+                    val satGuard = 1f / (1f + (c / 70f) * (c / 70f))
+                    var weight = amt * passFactor * darkW * satGuard
+                    if (weight < 0f) weight = 0f
+                    if (weight > 1f) weight = 1f
+                    chroma[i] = c + (blur[i] - c) * weight
+                }
+            }
             for (i in 0 until n) chroma[i] = b[i] - yArr[i]
-            boxBlur(chroma, blur, tmp, w, sh, radiusColor)
+            mixChroma(1f)
+            if (passes == 2) mixChroma(0.7f)
             for (i in 0 until n) {
-                b[i] = yArr[i] + chroma[i] + (blur[i] - chroma[i]) * amt
+                b[i] = yArr[i] + chroma[i]
             }
             for (i in 0 until n) chroma[i] = r[i] - yArr[i]
-            boxBlur(chroma, blur, tmp, w, sh, radiusColor)
+            mixChroma(1f)
+            if (passes == 2) mixChroma(0.7f)
             for (i in 0 until n) {
-                r[i] = yArr[i] + chroma[i] + (blur[i] - chroma[i]) * amt
+                r[i] = yArr[i] + chroma[i]
             }
             for (i in 0 until n) {
                 g[i] = (yArr[i] - 0.299f * r[i] - 0.114f * b[i]) / 0.587f
@@ -235,6 +268,87 @@ object DetailProcessor {
             }
         }
         out.setPixels(outPacked, 0, w, 0, writeTop, w, rows)
+    }
+
+    /**
+     * Result of the colour noise estimate (v0.12): [sigma] is
+     * the estimated chroma noise level in 0..255 units and
+     * [suggested] the colour NR slider value derived from it.
+     */
+    data class ColorNoiseEstimate(val sigma: Double, val suggested: Float)
+
+    /**
+     * Estimates the colour noise of [src] and suggests a
+     * colour NR slider value (v0.12).
+     *
+     * The estimator works on the two chroma channels (B-Y and
+     * R-Y) of a downscaled copy. For every pixel whose luma is
+     * locally flat (its high-pass luma residual is small, so it
+     * is not an edge) and not near white, the chroma high-pass
+     * residual (pixel minus its 4-neighbour average) is almost
+     * pure noise; its robust sigma (1.4826 x MAD, corrected for
+     * the residual's variance factor 1.25) is the noise level.
+     * Real colour detail is excluded by the flatness mask, so
+     * a saturated subject does not read as noise. The mapping
+     * sigma -> slider was calibrated on synthetic images with
+     * known noise: sigma 2 / 4 / 8 / 12 maps to roughly
+     * 6 / 21 / 52 / 82, and a clean image maps to 0.
+     */
+    fun estimateColorNoise(src: Bitmap): ColorNoiseEstimate {
+        val sampleW = minOf(src.width, 256)
+        val sampleH = minOf(src.height, 256)
+        if (sampleW < 3 || sampleH < 3) return ColorNoiseEstimate(0.0, 0f)
+        val small = Bitmap.createScaledBitmap(src, sampleW, sampleH, false)
+        val w = sampleW
+        val h = sampleH
+        val n = w * h
+        val packed = IntArray(n)
+        small.getPixels(packed, 0, w, 0, 0, w, h)
+        if (small !== src) small.recycle()
+        val yArr = FloatArray(n)
+        val cbArr = FloatArray(n)
+        val crArr = FloatArray(n)
+        for (i in 0 until n) {
+            val px = packed[i]
+            val r = ((px shr 16) and 0xFF).toFloat()
+            val g = ((px shr 8) and 0xFF).toFloat()
+            val b = (px and 0xFF).toFloat()
+            val y = 0.299f * r + 0.587f * g + 0.114f * b
+            yArr[i] = y
+            cbArr[i] = b - y
+            crArr[i] = r - y
+        }
+        fun neighbourAvg(a: FloatArray, x: Int, y: Int): Float {
+            val up = if (y > 0) a[(y - 1) * w + x] else a[y * w + x]
+            val dn = if (y < h - 1) a[(y + 1) * w + x] else a[y * w + x]
+            val lf = if (x > 0) a[y * w + x - 1] else a[y * w + x]
+            val rt = if (x < w - 1) a[y * w + x + 1] else a[y * w + x]
+            return (up + dn + lf + rt) / 4f
+        }
+        fun channelSigma(chroma: FloatArray): Double {
+            val residuals = ArrayList<Float>(n / 2)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val i = y * w + x
+                    if (yArr[i] >= 210f) continue
+                    val yRes = abs(yArr[i] - neighbourAvg(yArr, x, y))
+                    if (yRes >= 2f) continue
+                    residuals.add(chroma[i] - neighbourAvg(chroma, x, y))
+                }
+            }
+            if (residuals.size < 256) return 0.0
+            val sorted = residuals.sorted()
+            val median = sorted[sorted.size / 2].toDouble()
+            val absDev = DoubleArray(sorted.size) {
+                abs(sorted[it].toDouble() - median)
+            }
+            absDev.sort()
+            val mad = absDev[absDev.size / 2]
+            return 1.4826 * mad / 1.118
+        }
+        val sigma = (channelSigma(cbArr) + channelSigma(crArr)) / 2.0
+        val suggested = ((sigma - 1.2) * 8.0).toFloat().coerceIn(0f, 100f)
+        return ColorNoiseEstimate(sigma, suggested)
     }
 
     /**
