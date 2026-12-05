@@ -13,6 +13,10 @@ import kotlin.math.sqrt
  * between "Auto" (tone) and "WB: Auto". It replaces the single
  * open-loop ImageProcessor.autoLightParams of v0.10 - v0.18.
  *
+ * (v0.19.1: auto tone re-calibrated against a real Lightroom
+ * result - see autoTone; warm light is now largely kept by auto
+ * WB.)
+ *
  * Auto tone is CLOSED LOOP. The old version derived every slider
  * from the input histogram independently, so the sliders
  * compounded with each other and with the standard profile
@@ -67,6 +71,8 @@ object AutoAdjust {
         val saturation: Float,
         /** Only set for flat (hazy) scenes; 0 otherwise. */
         val dehaze: Float,
+        /** A little local contrast, as Lightroom's auto adds (v0.19.1). */
+        val clarity: Float,
         /** Short scene description, e.g. "明暗差の大きい場面（逆光など）". */
         val scene: String,
         /** What the correction did, e.g. "シャドウを持ち上げ、ハイライトを抑制". */
@@ -81,7 +87,8 @@ object AutoAdjust {
             blacks = blacks,
             vibrance = vibrance,
             saturation = saturation,
-            dehaze = dehaze
+            dehaze = dehaze,
+            clarity = clarity
         )
     }
 
@@ -260,35 +267,36 @@ object AutoAdjust {
     private fun lerp(a: Double, b: Double, t: Double): Double = a + (b - a) * t
 
     /**
-     * Golden-section search for the minimum of [f] on [lo, hi]
-     * ([evals] evaluations). The cost is not guaranteed unimodal,
-     * but along one slider with the others fixed it is close to
-     * it in practice, and the result is always inside the range.
+     * Bisection for a monotonic [f] on [lo, hi]: the x where f
+     * crosses [target] ([increasing] gives the direction). An
+     * unreachable target returns the nearer bound, so a slider
+     * saturates at its allowed range instead of failing.
      */
-    private fun goldenMin(lo: Double, hi: Double, evals: Int, f: (Double) -> Double): Double {
-        val g = (sqrt(5.0) - 1.0) / 2.0
+    private fun solve(
+        lo: Double,
+        hi: Double,
+        target: Double,
+        increasing: Boolean,
+        steps: Int = 9,
+        f: (Double) -> Double
+    ): Double {
         var a = lo
         var b = hi
-        var c = b - g * (b - a)
-        var d = a + g * (b - a)
-        var fc = f(c)
-        var fd = f(d)
-        repeat(evals - 2) {
-            if (fc < fd) {
-                b = d
-                d = c
-                fd = fc
-                c = b - g * (b - a)
-                fc = f(c)
-            } else {
-                a = c
-                c = d
-                fc = fd
-                d = a + g * (b - a)
-                fd = f(d)
-            }
+        val fa = f(a)
+        val fb = f(b)
+        if (increasing) {
+            if (target <= fa) return a
+            if (target >= fb) return b
+        } else {
+            if (target >= fa) return a
+            if (target <= fb) return b
         }
-        return if (fc < fd) c else d
+        repeat(steps) {
+            val m = (a + b) / 2.0
+            val below = if (increasing) f(m) < target else f(m) > target
+            if (below) a = m else b = m
+        }
+        return (a + b) / 2.0
     }
 
     // ------------------------------------------------------------
@@ -300,17 +308,21 @@ object AutoAdjust {
      * the white balance [temperature] / [tint] that will be in
      * effect, so the tone is judged on the colours the user sees.
      *
-     * The sliders are found together by minimising one cost over
-     * the simulated output (coordinate descent, golden-section
-     * search per slider, three rounds): a brightness term pulls
-     * the centre-weighted median toward the scene's target,
-     * penalty terms push against clipped highlights, crushed
-     * shadows, washed-out blacks and a dull top end, a mid-tone
-     * spread term asks for a natural amount of contrast, and a
-     * small cost on every slider's magnitude keeps the sliders
-     * from fighting each other (e.g. contrast up while blacks go
-     * up to undo it) - the simplest combination that reaches the
-     * look wins.
+     * Calibrated against Lightroom's Auto (v0.19.1, from a real
+     * Lightroom / RawLab pair of the same DNG): Lightroom barely
+     * moves exposure on a reasonably exposed photo, and gets its
+     * look from the END POINTS - blacks set deep (0.5th
+     * percentile near 3%), whites stretched until the brightest
+     * detail just reaches white - plus highlight recovery, shadow
+     * lift, a little clarity and vibrance. The v0.19 version did
+     * the opposite (moved exposure, left the end points), which
+     * gave a milky, flat result with lifted blacks.
+     *
+     * Each slider is solved by bisection against its own target
+     * measured on the SIMULATED OUTPUT (the sample run through the
+     * real ImageProcessor pipeline), in the order exposure ->
+     * highlights -> shadows -> blacks -> whites -> contrast, twice,
+     * so the end points settle after the others moved.
      */
     fun autoTone(sample: Bitmap, temperature: Float, tint: Float): ToneResult {
         val w = sample.width
@@ -351,135 +363,144 @@ object AutoAdjust {
             else -> "標準的な場面"
         }
 
-        // Metering: the centre-weighted median. In HDR scenes it
-        // sits in the bright background; the exposure correction
-        // is mostly switched off there (see strength) so the
-        // background holds while the shadow term lifts the subject.
+        // Exposure: only a clearly under- or over-exposed photo
+        // is moved, and only part of the way (Lightroom leaves a
+        // reasonable exposure alone; the end points do the rest).
         fun meter(st: Stats): Double = st.weightedPercentile(0.5).coerceAtLeast(0.005)
-        var target = 0.46
-        target = lerp(target, 0.27, lowKey)
-        target = lerp(target, 0.40, hdr)
-        val wMed0 = meter(s0).coerceAtLeast(0.02)
-        if (highKey > 0.0) {
-            target = lerp(target, maxOf(target, minOf(wMed0, 0.74)), highKey)
+        val m0 = meter(s0)
+        var lowBound = lerp(0.30, 0.17, lowKey)
+        var highBound = lerp(0.52, 0.74, highKey)
+        lowBound = lerp(lowBound, 0.22, hdr)
+        highBound = lerp(highBound, 0.80, hdr)
+        val meterGoal = when {
+            m0 < lowBound -> exp(ln(m0) + 0.75 * (ln(lowBound + 0.08) - ln(m0)))
+            m0 > highBound -> exp(ln(m0) + 0.75 * (ln(highBound - 0.06) - ln(m0)))
+            else -> -1.0
         }
-        // Partial correction in log space keeps some of the
-        // photo's own brightness (the photographer's intent).
-        // HDR scenes mostly keep their overall exposure: the
-        // shadow and highlight terms below do the work there (lift
-        // the backlit subject, hold the bright background).
-        val strength = (0.80 - 0.30 * lowKey - 0.40 * flat) * (1.0 - 0.7 * hdr)
-        val medianTarget = exp(ln(wMed0) + strength * (ln(target) - ln(wMed0)))
-        val lnTarget = ln(medianTarget)
 
-        // Shadow check: the 5th percentile normally; for HDR scenes
-        // a higher percentile, because there the "shadow" is a
-        // whole backlit subject, not a few dark corners.
         val shadowPct = 0.05 + 0.20 * hdr
         val shadowTarget = lerp(lerp(0.07, 0.025, lowKey), 0.34, hdr)
-        val blackTarget = lerp(0.05, 0.02, lowKey)
-        val whiteTarget = lerp(0.95, 0.88, lowKey)
-        val crushAllowed = lerp(0.01, 0.06, lowKey)
-        // Mid-tone spread (p25..p75) is only corrected outside a
-        // comfortable band, so a naturally soft or punchy photo is
-        // left alone and only clearly flat ones gain contrast.
-        val spreadLow = lerp(0.18, 0.22, flat)
-        val spreadHigh = 0.38
-        val spreadWeight = lerp(lerp(4.0, 14.0, flat), 1.0, maxOf(hdr, lowKey))
-        val exposureWeight = 30.0 * (1.0 - 0.7 * hdr)
-
-        fun cost(p: EditParams): Double {
-            val st = stats(p)
-            val med = meter(st)
-            // In HDR scenes the centre-weighted median often sits on
-            // the backlit subject itself, so lifting the subject
-            // raises it; being brighter than the target is therefore
-            // hardly penalised there (only darker is).
-            val dl = ln(med) - lnTarget
-            var c = exposureWeight * dl * dl * (if (dl > 0.0) 1.0 - 0.9 * hdr else 1.0)
-            // Highlights about to clip (source-unclipped pixels),
-            // and newly clipped ones.
-            val p99 = st.unclippedPercentile(0.99)
-            if (p99 > 0.94) c += 400.0 * (p99 - 0.94) * (p99 - 0.94)
-            c += 200.0 * st.unclippedFractionAbove(0.985)
-            // Crushed shadows: too large a share at near-black, and
-            // a 5th percentile below the scene's shadow target.
-            val crush = st.fractionBelow(0.03)
-            if (crush > crushAllowed) c += 40.0 * (crush - crushAllowed)
-            val p05 = st.percentile(shadowPct)
-            if (p05 < shadowTarget) {
-                c += (120.0 + 400.0 * hdr) * (shadowTarget - p05) * (shadowTarget - p05)
-            }
-            // Washed-out blacks.
-            val p005 = st.percentile(0.005)
-            // Eased in HDR scenes, where the darkest area is the
-            // backlit subject that the shadow term is lifting.
-            if (p005 > blackTarget) {
-                c += 25.0 * (1.0 - 0.85 * hdr) * (p005 - blackTarget) * (p005 - blackTarget)
-            }
-            // Dull top end (never reaching near-white).
-            val p995 = st.percentile(0.995)
-            if (p995 < whiteTarget) c += 40.0 * (whiteTarget - p995) * (whiteTarget - p995)
-            // Mid-tone contrast.
-            val spread = st.percentile(0.75) - st.percentile(0.25)
-            if (spread < spreadLow) c += spreadWeight * (spreadLow - spread) * (spreadLow - spread)
-            if (spread > spreadHigh) c += spreadWeight * (spread - spreadHigh) * (spread - spreadHigh)
-            // Slider economy: prefer the smallest set of moves.
-            c += 0.05 * p.exposure * p.exposure
-            val q = (p.contrast * p.contrast + p.highlights * p.highlights +
-                p.shadows * p.shadows + p.whites * p.whites +
-                p.blacks * p.blacks + p.dehaze * p.dehaze) / 10000.0
-            c += 0.08 * q
-            return c
-        }
-
-        val hiMin = -(60.0 + 25.0 * hdr)
+        // End points (0.5th / 99.5th percentiles of the output).
+        val blackTarget = lerp(lerp(0.028, 0.012, lowKey), 0.045, maxOf(hdr, flat * 0.5))
+        val whiteTarget = lerp(0.92, 0.85, lowKey)
+        val hiMin = -(70.0 + 15.0 * hdr)
         val shMax = 60.0 + 25.0 * hdr
-        repeat(3) { round ->
-            val evals = if (round == 0) 12 else 8
-            cur = cur.copy(exposure = goldenMin(-2.0, 2.0, evals) { v ->
-                cost(cur.copy(exposure = v.toFloat()))
-            }.toFloat())
-            // Lightroom-style directions: auto only recovers
-            // highlights and lifts shadows, never the reverse.
-            cur = cur.copy(highlights = goldenMin(hiMin, 0.0, evals) { v ->
-                cost(cur.copy(highlights = v.toFloat()))
-            }.toFloat())
-            cur = cur.copy(shadows = goldenMin(0.0, shMax, evals) { v ->
-                cost(cur.copy(shadows = v.toFloat()))
-            }.toFloat())
-            cur = cur.copy(whites = goldenMin(-15.0, 45.0, evals) { v ->
-                cost(cur.copy(whites = v.toFloat()))
-            }.toFloat())
-            cur = cur.copy(blacks = goldenMin(-45.0, 15.0, evals) { v ->
-                cost(cur.copy(blacks = v.toFloat()))
-            }.toFloat())
-            cur = cur.copy(contrast = goldenMin(-15.0, 30.0, evals) { v ->
-                cost(cur.copy(contrast = v.toFloat()))
-            }.toFloat())
-            // Flat (hazy) scenes may also use dehaze, the one tool
-            // that stretches a lifted, low-contrast tonal range
-            // without crushing.
+
+        repeat(2) {
+            if (meterGoal > 0.0) {
+                cur = cur.copy(
+                    exposure = solve(-2.0, 2.0, meterGoal, true) { e ->
+                        meter(stats(cur.copy(exposure = e.toFloat())))
+                    }.toFloat()
+                )
+            }
+            // Unused headroom: when even the bright parts stay far
+            // from white (98th percentile under 0.80), the photo is
+            // simply underexposed - raise exposure until the top
+            // reaches ~0.88, but not past the upper metering bound.
+            if (stats(cur).percentile(0.98) < 0.80 && lowKey < 0.5) {
+                val eTop = solve(cur.exposure.toDouble(), 2.0, 0.88, true) { e ->
+                    stats(cur.copy(exposure = e.toFloat())).percentile(0.98)
+                }
+                val eCap = solve(cur.exposure.toDouble(), 2.0, highBound - 0.04, true) { e ->
+                    meter(stats(cur.copy(exposure = e.toFloat())))
+                }
+                cur = cur.copy(exposure = minOf(eTop, eCap).toFloat())
+            }
+            // Shadows: lift a crushed shadow percentile.
+            val ps = stats(cur).percentile(shadowPct)
+            cur = cur.copy(
+                shadows = if (ps < shadowTarget) {
+                    solve(0.0, shMax, shadowTarget, true) { v ->
+                        stats(cur.copy(shadows = v.toFloat())).percentile(shadowPct)
+                    }
+                } else {
+                    0.0
+                }.toFloat()
+            )
+            // Blacks: put the 0.5th percentile at the black target
+            // - mostly deepening washed-out blacks (the main gap to
+            // Lightroom on the reference photo: 0.185 vs 0.027).
+            cur = cur.copy(
+                blacks = solve(-60.0, 15.0, blackTarget, true) { v ->
+                    stats(cur.copy(blacks = v.toFloat())).percentile(0.005)
+                }.toFloat()
+            )
+            // Whites: only stretch a DULL top end (98th percentile
+            // short of the target); a top end that already reaches
+            // near-white is left alone.
+            val p98 = stats(cur).percentile(0.98)
+            cur = cur.copy(
+                whites = if (p98 < whiteTarget) {
+                    solve(0.0, 45.0, whiteTarget, true) { v ->
+                        stats(cur.copy(whites = v.toFloat())).percentile(0.98)
+                    }
+                } else {
+                    0.0
+                }.toFloat()
+            )
+            // Highlights: recover when more than ~1.5% of the
+            // pixels that are NOT clipped in the source end up near
+            // white (Lightroom's reference result: 1.6%); harder in
+            // HDR scenes.
+            val nearWhite = stats(cur).unclippedFractionAbove(0.95)
+            cur = cur.copy(
+                highlights = minOf(
+                    if (nearWhite > 0.015) {
+                        solve(hiMin, 0.0, 0.015, false) { v ->
+                            stats(cur.copy(highlights = v.toFloat())).unclippedFractionAbove(0.95)
+                        }
+                    } else {
+                        0.0
+                    },
+                    -40.0 * hdr
+                ).toFloat()
+            )
+            // Contrast: only outside a comfortable mid-tone band,
+            // and gently (Lightroom: +6 on the reference) - the end
+            // points above already give most of the punch.
+            val st = stats(cur)
+            val spread = st.percentile(0.75) - st.percentile(0.25)
+            val spreadLow = lerp(0.18, 0.22, flat)
+            val spreadHigh = 0.38
+            cur = cur.copy(
+                contrast = when {
+                    spread < spreadLow && lowKey < 0.5 && hdr < 0.5 ->
+                        solve(0.0, 15.0, lerp(spread, spreadLow, 0.8), true) { v ->
+                            stats(cur.copy(contrast = v.toFloat()))
+                                .let { it.percentile(0.75) - it.percentile(0.25) }
+                        }
+                    spread > spreadHigh ->
+                        solve(-15.0, 0.0, lerp(spread, spreadHigh, 0.6), true) { v ->
+                            stats(cur.copy(contrast = v.toFloat()))
+                                .let { it.percentile(0.75) - it.percentile(0.25) }
+                        }
+                    else -> 0.0
+                }.toFloat()
+            )
+            // Hazy scenes may also use dehaze, the one tool that
+            // stretches a lifted, low-contrast range well.
             if (flat > 0.3) {
-                cur = cur.copy(dehaze = goldenMin(0.0, 35.0 * flat, evals) { v ->
-                    cost(cur.copy(dehaze = v.toFloat()))
-                }.toFloat())
+                val p005 = stats(cur).percentile(0.005)
+                if (p005 > blackTarget + 0.02) {
+                    cur = cur.copy(
+                        dehaze = solve(0.0, 35.0 * flat, blackTarget, false) { v ->
+                            stats(cur.copy(dehaze = v.toFloat())).percentile(0.005)
+                        }.toFloat()
+                    )
+                }
             }
         }
-        // Final exposure touch-up after the other sliders moved.
-        cur = cur.copy(exposure = goldenMin(-2.0, 2.0, 12) { v ->
-            cost(cur.copy(exposure = v.toFloat()))
-        }.toFloat())
 
-        // Colour: vibrance for a dull photo (open loop, mild).
+        // Colour: vibrance like Lightroom's usual +10..+20, more
+        // for a dull photo, less at night.
         val chroma = stats(cur).meanChroma
-        val chromaTarget = 0.16 - 0.04 * lowKey
-        val vibrance = if (chroma < chromaTarget) {
-            ((chromaTarget - chroma) / 0.10 * 25.0 * (1.0 - 0.4 * lowKey)).coerceIn(0.0, 20.0)
-        } else {
-            0.0
-        }
+        val vibrance = ((10.0 + c01((0.16 - chroma) / 0.10) * 12.0) * (1.0 - 0.5 * lowKey))
+            .coerceIn(0.0, 22.0)
         val saturation = if (chroma < 0.07) ((0.07 - chroma) * 100.0).coerceIn(0.0, 6.0) else 0.0
+        // Clarity: Lightroom's auto adds a little local contrast
+        // (+8 on the reference photo); none at night (noise).
+        val clarity = (8.0 + 7.0 * flat) * (1.0 - lowKey)
 
         // Values that would read as noise on the slider are
         // snapped to 0 (a +2 contrast is not a decision).
@@ -499,22 +520,21 @@ object AutoAdjust {
         if (abs(exposure) >= 0.1f) {
             acts.add(if (exposure > 0f) "明るく" else "暗く")
         } else {
-            acts.add("明るさはほぼそのまま")
+            acts.add("明るさはそのまま")
         }
         if (shadows >= 15f) acts.add("シャドウを持ち上げ")
         if (highlights <= -15f) acts.add("ハイライトを抑制")
-        if (contrast >= 8f) acts.add("メリハリを追加")
-        if (contrast <= -8f) acts.add("コントラストを和らげ")
         if (blacks <= -10f) acts.add("黒を締め")
         if (whites >= 10f) acts.add("白を伸ばし")
+        if (contrast >= 8f) acts.add("メリハリを追加")
+        if (contrast <= -8f) acts.add("コントラストを和らげ")
         if (dehaze >= 5f) acts.add("かすみを除去")
-        if (vibrance >= 8.0) acts.add("色を少し鮮やかに")
         if (lowKey >= 0.5) acts.add("暗さの雰囲気は残しています")
         if (highKey >= 0.5) acts.add("明るさを保っています")
         return ToneResult(
             exposure, contrast, highlights, shadows, whites, blacks,
             vibrance.roundToInt().toFloat(), saturation.roundToInt().toFloat(),
-            dehaze, scene, acts.joinToString("、")
+            dehaze, clarity.roundToInt().toFloat(), scene, acts.joinToString("、")
         )
     }
 
@@ -624,8 +644,9 @@ object AutoAdjust {
         // scene's own colour than the light's, so it lowers the
         // confidence.
         val coverage = finalWeight / measurable
-        val gm = (eu + ev) / sqrt(2.0)
-        val plaus = exp(-maxOf(0.0, abs(gm) - 0.12).let { it * it } / (2.0 * 0.12 * 0.12))
+        val plaus = exp(
+            -maxOf(0.0, abs((eu + ev) / sqrt(2.0)) - 0.12).let { it * it } / (2.0 * 0.12 * 0.12)
+        )
         val confidence = coverage * plaus
         val confFactor = c01((confidence - 0.08) / 0.22)
         // 85% at full confidence: a little of the light's own
@@ -636,8 +657,23 @@ object AutoAdjust {
         //   ln(R/G) = t ln 1.6 + k ln(1.18 / 0.72)
         //   ln(B/G) = t ln 0.55 + k ln(1.18 / 0.72)
         // for the gains that cancel the estimated cast (-eu, -ev).
-        val lnRg = -eu
-        val lnBg = -ev
+        // Warm light is mostly kept (v0.19.1): a sunlit / golden
+        // hour scene neutralised to gray looks cold and lifeless
+        // (Lightroom keeps "As Shot" for its auto, and the
+        // reference comparison showed RawLab cooling a warm street
+        // scene). Only part of a warm cast is removed; cool and
+        // green / magenta casts are corrected as before.
+        val warmAxis = (eu - ev) / sqrt(2.0)
+        val gmAxis = (eu + ev) / sqrt(2.0)
+        // Half of a mild warm cast is kept; a strong one
+        // (tungsten indoors, far beyond golden-hour warmth) is
+        // removed fully again.
+        val keepFrac = 0.5 * c01((0.5 - warmAxis) / 0.35)
+        val warmKept = if (warmAxis > 0.0) warmAxis * (1.0 - keepFrac) else warmAxis
+        val cu = (warmKept + gmAxis) / sqrt(2.0)
+        val cv = (gmAxis - warmKept) / sqrt(2.0)
+        val lnRg = -cu
+        val lnBg = -cv
         val tSolved = (lnRg - lnBg) / ln(1.6 / 0.55)
         val kSolved = (lnRg - tSolved * ln(1.6)) / ln(1.18 / 0.72)
         val temperature = (tSolved * strength * 100.0).coerceIn(-60.0, 60.0)

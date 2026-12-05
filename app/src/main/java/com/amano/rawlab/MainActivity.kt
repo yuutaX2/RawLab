@@ -1540,7 +1540,7 @@ private fun RawLabScreen() {
      * tone alone keeps the current white balance. Only the
      * sliders the corrections own change (tone: exposure,
      * contrast, highlights, shadows, whites, blacks, vibrance,
-     * saturation, and dehaze for hazy scenes; WB: temperature and
+     * saturation, clarity, and dehaze for hazy scenes; WB: temperature and
      * tint); everything else stays as edited.
      */
     fun runAuto(tone: Boolean, wb: Boolean) {
@@ -1968,7 +1968,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.19.0", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.19.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -3005,7 +3005,7 @@ private fun RawLabScreen() {
                     AutoRow(
                         label = "自動トーン",
                         note = autoToneNote.ifEmpty {
-                            "明るさ・コントラスト・白黒レベルなどを場面に合わせて自動調整"
+                            "明るさ・白黒レベル・コントラスト・明瞭度などを場面に合わせて自動調整"
                         },
                         busy = autoBusy
                     ) {
@@ -3905,11 +3905,13 @@ private fun RawLabScreen() {
                 label = "自動",
                 selected = false,
                 onClick = {
-                    // One tap = auto white balance + auto tone
-                    // (v0.19); each also has its own button at the
-                    // top of the ライト / カラー panels.
+                    // One tap = auto tone only, keeping the as-shot
+                    // white balance like Lightroom's Auto (v0.19.1;
+                    // v0.19 also ran auto WB here, which cooled
+                    // warm daylight scenes). Auto WB has its own
+                    // button at the top of the カラー panel.
                     if (loaded != null) {
-                        runAuto(tone = true, wb = true)
+                        runAuto(tone = true, wb = false)
                         editCategory = EditCategory.LIGHT
                     }
                 }
