@@ -3,6 +3,7 @@ package com.amano.rawlab
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -608,8 +609,9 @@ object ImageProcessor {
     }
 
     /**
-     * Simple automatic light correction, computed from the
-     * luminance histogram of the (unedited) working image.
+     * Automatic correction, computed from the (unedited) working
+     * image. Strengthened in v0.10 from light-only to a full
+     * one-tap correction:
      *
      * - Exposure: shifts the median luminance toward a mid-gray
      *   target (118 in gamma space), expressed in EV and clamped
@@ -619,10 +621,24 @@ object ImageProcessor {
      *   crushed near black, up to +70.
      * - Highlights: pulled down when the bright end (95th
      *   percentile) sits at the clipping point, down to -70.
+     * - Contrast: raised when the p5..p95 spread is narrow
+     *   (a flat, hazy shot), lowered slightly when it is very
+     *   wide already.
+     * - Blacks / whites: the black point is deepened when even
+     *   the 1st percentile floats above it (washed-out blacks),
+     *   and the white point is stretched when the 99th
+     *   percentile never reaches it (dull highlights).
+     * - Vibrance: raised when the average saturation is low.
+     * - White balance: a gray-world estimate over mid-tone,
+     *   not-too-colourful pixels, solved back through the
+     *   app's own temperature / tint gain model (R = 1.6^t *
+     *   1.18^u, G = 0.72^u, B = 0.55^t * 1.18^u) and applied
+     *   at 80% strength, clamped to +/-70 on both sliders so
+     *   a strongly coloured scene is not neutralised flat.
      *
-     * Returns an EditParams with only exposure / shadows /
-     * highlights set; the caller merges those three fields into
-     * the current parameters so color, crop and rotation survive.
+     * Returns an EditParams with only those fields set; the
+     * caller merges them into the current parameters so the
+     * remaining settings (crop, curves, HSL, ...) survive.
      */
     fun autoLightParams(src: Bitmap): EditParams {
         val sampleW = minOf(src.width, 256)
@@ -633,13 +649,43 @@ object ImageProcessor {
         small.getPixels(pixels, 0, sampleW, 0, 0, sampleW, sampleH)
         if (small !== src) small.recycle()
         val bins = IntArray(256)
+        var satSum = 0.0
+        var satCount = 0
+        // Gray-world accumulators in linear space.
+        var linR = 0.0
+        var linG = 0.0
+        var linB = 0.0
+        var linCount = 0
         for (px in pixels) {
+            val r = (px shr 16) and 0xFF
+            val g = (px shr 8) and 0xFF
+            val b = px and 0xFF
             val lum = (
-                0.2126 * ((px shr 16) and 0xFF) +
-                    0.7152 * ((px shr 8) and 0xFF) +
-                    0.0722 * (px and 0xFF)
+                0.2126 * r + 0.7152 * g + 0.0722 * b
                 ).roundToInt().coerceIn(0, 255)
             bins[lum]++
+            val mx = maxOf(r, g, b)
+            val mn = minOf(r, g, b)
+            if (mx >= 25) {
+                satSum += (mx - mn).toDouble() / mx.toDouble()
+                satCount++
+            }
+            // Mid-tone, not strongly coloured pixels only: the
+            // gray-world assumption breaks on large saturated
+            // areas (a red car, a blue sky filling the frame).
+            if (lum in 10..245 && mx > 0) {
+                val lr = (r / 255.0).pow(2.2)
+                val lg = (g / 255.0).pow(2.2)
+                val lb = (b / 255.0).pow(2.2)
+                val lMax = maxOf(lr, lg, lb)
+                val lMin = minOf(lr, lg, lb)
+                if (lMin > 0.002 && lMax / lMin <= 3.0) {
+                    linR += lr
+                    linG += lg
+                    linB += lb
+                    linCount++
+                }
+            }
         }
         val total = pixels.size.toDouble()
         fun percentile(frac: Double): Int {
@@ -652,8 +698,10 @@ object ImageProcessor {
             return 255
         }
         val median = percentile(0.5)
+        val p1 = percentile(0.01)
         val p5 = percentile(0.05)
         val p95 = percentile(0.95)
+        val p99 = percentile(0.99)
         val exposure = if (median > 0) {
             log2(118.0 / median.toDouble()).toFloat().coerceIn(-1.5f, 1.5f)
         } else {
@@ -663,10 +711,59 @@ object ImageProcessor {
         }
         val shadows = ((30 - p5) * 1.5).toFloat().coerceIn(0f, 70f)
         val highlights = (-(p95 - 235) * 2.0).toFloat().coerceIn(-70f, 0f)
+        val spread = p95 - p5
+        val contrast = ((190 - spread) * 0.22).toFloat().coerceIn(-15f, 35f)
+        val blacks = if (p1 > 14) {
+            (-(p1 - 14) * 0.9).toFloat().coerceIn(-45f, 0f)
+        } else {
+            0f
+        }
+        val whites = if (p99 < 240) {
+            ((240 - p99) * 0.9).toFloat().coerceIn(0f, 45f)
+        } else {
+            0f
+        }
+        val avgSat = if (satCount > 0) satSum / satCount else 0.0
+        val vibrance = if (avgSat < 0.16) {
+            ((0.16 - avgSat) * 160.0).toFloat().coerceIn(0f, 30f)
+        } else {
+            0f
+        }
+        var temperature = 0f
+        var tint = 0f
+        if (linCount >= 64) {
+            val meanR = linR / linCount
+            val meanG = linG / linCount
+            val meanB = linB / linCount
+            if (meanR > 1e-6 && meanG > 1e-6 && meanB > 1e-6) {
+                // Desired channel gains (normalised to G), solved
+                // through the app's gain model:
+                //   ln(R/G) = t * ln 1.6 + u * ln(1.18 / 0.72)
+                //   ln(B/G) = t * ln 0.55 + u * ln(1.18 / 0.72)
+                val lnRg = ln(meanG / meanR)
+                val lnBg = ln(meanG / meanB)
+                val lnTempSpan = ln(1.6 / 0.55)
+                val lnTintSpan = ln(1.18 / 0.72)
+                val tSolved = (lnRg - lnBg) / lnTempSpan
+                val uSolved = (lnRg - tSolved * ln(1.6)) / lnTintSpan
+                // 80% strength: a full neutralisation often
+                // looks sterile on real scenes.
+                temperature = (tSolved * 0.8 * 100.0).toFloat()
+                    .coerceIn(-70f, 70f)
+                tint = (uSolved * 0.8 * 100.0).toFloat()
+                    .coerceIn(-70f, 70f)
+            }
+        }
         return EditParams(
             exposure = exposure,
             shadows = shadows,
-            highlights = highlights
+            highlights = highlights,
+            contrast = contrast,
+            blacks = blacks,
+            whites = whites,
+            vibrance = vibrance,
+            temperature = temperature,
+            tint = tint
         )
     }
 

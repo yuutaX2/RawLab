@@ -23,6 +23,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,6 +72,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -1208,6 +1210,12 @@ private fun RawLabScreen() {
     var params by remember { mutableStateOf(EditParams()) }
     var loading by remember { mutableStateOf(false) }
     var showBefore by remember { mutableStateOf(false) }
+    // Pinch zoom of the editing preview (v0.10). The offset is a
+    // graphicsLayer translation in box pixels; both reset when
+    // the photo changes or the local-adjustment editor opens
+    // (its drags own the photo there).
+    var zoomScale by remember { mutableStateOf(1f) }
+    var zoomOffset by remember { mutableStateOf(Offset.Zero) }
     var status by remember { mutableStateOf("") }
     var histogram by remember { mutableStateOf<Array<IntArray>?>(null) }
     // Crop mode: edits a draft rectangle/rotation first and only
@@ -1414,6 +1422,8 @@ private fun RawLabScreen() {
     LaunchedEffect(currentUri) {
         val uri = currentUri ?: return@LaunchedEffect
         cropMode = false
+        zoomScale = 1f
+        zoomOffset = Offset.Zero
         // The edit history belongs to one photo; switching
         // photos starts it over (v0.8).
         undoStack = emptyList()
@@ -1443,6 +1453,15 @@ private fun RawLabScreen() {
             "このDNGはプレビュー表示です（RAW現像は未対応の圧縮形式）"
         } else {
             "読み込みました"
+        }
+    }
+
+    // The local-adjustment editor owns the photo drags, so the
+    // zoom is reset (and unavailable) while it is open (v0.10).
+    LaunchedEffect(editCategory) {
+        if (editCategory == EditCategory.LOCAL) {
+            zoomScale = 1f
+            zoomOffset = Offset.Zero
         }
     }
 
@@ -1587,7 +1606,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.9.2", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.10", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -1836,14 +1855,84 @@ private fun RawLabScreen() {
                         } else {
                             Modifier
                                 .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = zoomScale
+                                    scaleY = zoomScale
+                                    translationX = zoomOffset.x
+                                    translationY = zoomOffset.y
+                                }
                                 .pointerInput(loaded) {
                                     detectTapGestures(
                                         onPress = {
-                                            showBefore = true
+                                            // The before image appears
+                                            // only for a deliberate hold:
+                                            // a pinch or pan cancels the
+                                            // press (its moves are
+                                            // consumed by the transform
+                                            // detector) before the delay
+                                            // elapses.
+                                            val job = launch {
+                                                delay(120)
+                                                showBefore = true
+                                            }
                                             tryAwaitRelease()
+                                            job.cancel()
                                             showBefore = false
+                                        },
+                                        onDoubleTap = { tap ->
+                                            if (zoomScale > 1.01f) {
+                                                zoomScale = 1f
+                                                zoomOffset = Offset.Zero
+                                            } else {
+                                                val target = 2.5f
+                                                val center = Offset(
+                                                    size.width / 2f,
+                                                    size.height / 2f
+                                                )
+                                                var off = (center - tap) *
+                                                    (target - 1f)
+                                                val maxX = (target - 1f) *
+                                                    size.width / 2f
+                                                val maxY = (target - 1f) *
+                                                    size.height / 2f
+                                                off = Offset(
+                                                    off.x.coerceIn(-maxX, maxX),
+                                                    off.y.coerceIn(-maxY, maxY)
+                                                )
+                                                zoomScale = target
+                                                zoomOffset = off
+                                            }
                                         }
                                     )
+                                }
+                                .pointerInput(loaded) {
+                                    detectTransformGestures { centroid, pan, zoom, _ ->
+                                        val oldScale = zoomScale
+                                        val newScale = (oldScale * zoom)
+                                            .coerceIn(1f, 5f)
+                                        if (newScale <= 1f) {
+                                            zoomScale = 1f
+                                            zoomOffset = Offset.Zero
+                                        } else {
+                                            val center = Offset(
+                                                size.width / 2f,
+                                                size.height / 2f
+                                            )
+                                            var off = zoomOffset + pan +
+                                                (centroid - center - zoomOffset) *
+                                                (1f - newScale / oldScale)
+                                            val maxX = (newScale - 1f) *
+                                                size.width / 2f
+                                            val maxY = (newScale - 1f) *
+                                                size.height / 2f
+                                            off = Offset(
+                                                off.x.coerceIn(-maxX, maxX),
+                                                off.y.coerceIn(-maxY, maxY)
+                                            )
+                                            zoomScale = newScale
+                                            zoomOffset = off
+                                        }
+                                    }
                                 }
                         }
                     )
@@ -3222,7 +3311,7 @@ private fun RawLabScreen() {
                     text = if (editCategory == EditCategory.LOCAL) {
                         "部分補正の選択中は、写真をドラッグして編集します"
                     } else {
-                        "画像を押している間、編集前が表示されます"
+                        "長押しで編集前、ピンチ／ダブルタップで拡大できます"
                     },
                     fontSize = 11.sp,
                     lineHeight = 13.sp,
@@ -3255,13 +3344,20 @@ private fun RawLabScreen() {
                                 params.copy(
                                     exposure = auto.exposure,
                                     shadows = auto.shadows,
-                                    highlights = auto.highlights
+                                    highlights = auto.highlights,
+                                    contrast = auto.contrast,
+                                    blacks = auto.blacks,
+                                    whites = auto.whites,
+                                    vibrance = auto.vibrance,
+                                    temperature = auto.temperature,
+                                    tint = auto.tint
                                 )
                             )
                             editCategory = EditCategory.LIGHT
                             status = String.format(
-                                "自動補正を適用しました（露出 %.2f / シャドウ %.0f / ハイライト %.0f）",
-                                auto.exposure, auto.shadows, auto.highlights
+                                "自動補正を適用しました（露出 %.2f / コントラスト %.0f / 色温度 %.0f / 色かぶり %.0f）",
+                                auto.exposure, auto.contrast,
+                                auto.temperature, auto.tint
                             )
                         }
                     }
