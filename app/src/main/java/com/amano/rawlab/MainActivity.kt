@@ -103,6 +103,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val PREFS_NAME = "rawlab_edits"
 private const val EXPORT_PREFS_NAME = "rawlab_export"
@@ -1551,9 +1552,12 @@ private fun RawLabScreen() {
         val ld = loaded
         val available = ld != null &&
             ld.dngInfo?.isUncompressedRaw == true && !ld.previewMode
-        profiledBase = if (useProfile && available) {
+        // Copy the base into a local val: the smart cast on ld
+        // does not reach inside the withContext lambda.
+        val baseCopy = if (available) ld?.base else null
+        profiledBase = if (useProfile && baseCopy != null) {
             withContext(Dispatchers.Default) {
-                ProfileProcessor.apply(ld.base)
+                ProfileProcessor.apply(baseCopy)
             }
         } else {
             null
@@ -1708,7 +1712,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.14", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.14.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -1974,18 +1978,22 @@ private fun RawLabScreen() {
                                         onPress = {
                                             // The before image appears
                                             // only for a deliberate hold:
-                                            // a pinch or pan cancels the
-                                            // press (its moves are
-                                            // consumed by the transform
-                                            // detector) before the delay
-                                            // elapses.
-                                            val job = launch {
-                                                delay(120)
-                                                showBefore = true
+                                            // if the press ends (or is
+                                            // cancelled by a pinch or
+                                            // pan, whose moves the
+                                            // transform detector
+                                            // consumes) within 120 ms,
+                                            // nothing happens. Only a
+                                            // press still held after
+                                            // the timeout shows it.
+                                            val quick = withTimeoutOrNull(120L) {
+                                                tryAwaitRelease()
                                             }
-                                            tryAwaitRelease()
-                                            job.cancel()
-                                            showBefore = false
+                                            if (quick == null) {
+                                                showBefore = true
+                                                tryAwaitRelease()
+                                                showBefore = false
+                                            }
                                         },
                                         onDoubleTap = { tap ->
                                             if (zoomScale > 1.01f) {
