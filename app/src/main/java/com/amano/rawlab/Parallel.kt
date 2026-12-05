@@ -37,8 +37,18 @@ object ParallelRunner {
     private const val MIN_PARALLEL_PIXELS = 262144
 
     fun runRanges(total: Int, block: (Int, Int) -> Unit) {
+        runRanges(total, MIN_PARALLEL_PIXELS, block)
+    }
+
+    /**
+     * Like [runRanges] with a caller-chosen parallel threshold,
+     * for loops whose index is not a pixel count (for example
+     * the row range of a resampling pass, where each row costs
+     * a full image width of work).
+     */
+    fun runRanges(total: Int, minParallel: Int, block: (Int, Int) -> Unit) {
         val p = pool
-        if (p == null || total < MIN_PARALLEL_PIXELS) {
+        if (p == null || total < minParallel) {
             block(0, total)
             return
         }

@@ -1759,7 +1759,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.16.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.17", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -3321,6 +3321,69 @@ private fun RawLabScreen() {
                     ) {
                         params = params.copy(vignette = it)
                     }
+                    // Chromatic aberration + distortion (v0.17).
+                    // The DNG carries no lens profile, so the CA
+                    // values are estimated from the photo itself
+                    // and can be fine-tuned with the sliders.
+                    TextButton(
+                        onClick = {
+                            val base = profiledBase ?: loaded?.base
+                            if (base != null) {
+                                scope.launch {
+                                    val est = withContext(Dispatchers.Default) {
+                                        LensCorrector.estimateCa(base)
+                                    }
+                                    if (est == null) {
+                                        status = "色収差を測れる輪郭が" +
+                                            "見つかりませんでした"
+                                    } else {
+                                        applyCommitted(
+                                            params.copy(
+                                                caRed = est.first,
+                                                caBlue = est.second
+                                            )
+                                        )
+                                        status = String.format(
+                                            "色収差を自動補正しました" +
+                                                "（赤 %.0f / 青 %.0f）",
+                                            est.first, est.second
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    ) {
+                        Text("色収差を自動補正")
+                    }
+                    EditSlider(
+                        "色収差（赤）", params.caRed, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(caRed = 0f) }
+                    ) {
+                        params = params.copy(caRed = it)
+                    }
+                    EditSlider(
+                        "色収差（青）", params.caBlue, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(caBlue = 0f) }
+                    ) {
+                        params = params.copy(caBlue = it)
+                    }
+                    EditSlider(
+                        "歪曲", params.distortion, -100f, 100f, "%.0f",
+                        onReset = { params = params.copy(distortion = 0f) }
+                    ) {
+                        params = params.copy(distortion = it)
+                    }
+                    Text(
+                        text = "色収差は周辺の色づき（フリンジ）を、" +
+                            "歪曲は直線の曲がりを補正します。歪曲は" +
+                            "プラスで樽型、マイナスで糸巻き型の補正に" +
+                            "なります。どちらも切り抜きより前に適用" +
+                            "されます",
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        color = Color(0xFF9AA0A6),
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
                 }
                 EditCategory.LOCAL -> {
                     // Local adjustments (v0.9). The geometry is

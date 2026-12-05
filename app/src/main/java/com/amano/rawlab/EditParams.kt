@@ -59,6 +59,17 @@ data class EditParams(
     // them. Applied by ImageProcessor as a radial gain in gamma
     // space, after colour grading.
     val vignette: Float = 0f,
+    // Lens geometry corrections (v0.17): lateral chromatic
+    // aberration (per-channel radial scaling, caRed / caBlue)
+    // and radial distortion correction, applied by
+    // LensCorrector at the start of ImageProcessor.apply,
+    // before rotation / crop. All -100..+100, 0 is neutral.
+    // They are resampling operations, not per-pixel edits, so
+    // they are not part of hasNoPixelEdits() - check
+    // hasNoLensEdits() instead.
+    val caRed: Float = 0f,
+    val caBlue: Float = 0f,
+    val distortion: Float = 0f,
     // Detail (v0.7): spatial filters applied by DetailProcessor
     // to the edited bitmap, NOT per-pixel edits, so they are not
     // part of hasNoPixelEdits() - check hasNoDetailEdits()
@@ -112,6 +123,11 @@ data class EditParams(
     fun hasNoGradingEdits(): Boolean {
         return gradeShadowSat == 0f && gradeMidSat == 0f &&
             gradeHighSat == 0f
+    }
+
+    /** True when all three lens geometry values are 0 (v0.17). */
+    fun hasNoLensEdits(): Boolean {
+        return caRed == 0f && caBlue == 0f && distortion == 0f
     }
 
     /**
@@ -192,6 +208,10 @@ data class EditParams(
         o.put("gradeHighSat", gradeHighSat.toDouble())
         // Vignette and detail keys (v0.7).
         o.put("vignette", vignette.toDouble())
+        // Lens geometry keys (v0.17).
+        o.put("caRed", caRed.toDouble())
+        o.put("caBlue", caBlue.toDouble())
+        o.put("distortion", distortion.toDouble())
         o.put("detailSharpen", detailSharpen.toDouble())
         o.put("detailNoiseLuma", detailNoiseLuma.toDouble())
         o.put("detailNoiseColor", detailNoiseColor.toDouble())
@@ -281,6 +301,15 @@ data class EditParams(
                     // older saved JSON has none of them, so every
                     // read defaults to neutral / off.
                     vignette = o.optDouble("vignette", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
+                    // Lens geometry keys were added in v0.17;
+                    // older saved JSON has none of them, so
+                    // every read defaults to neutral.
+                    caRed = o.optDouble("caRed", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
+                    caBlue = o.optDouble("caBlue", 0.0)
+                        .toFloat().coerceIn(-100f, 100f),
+                    distortion = o.optDouble("distortion", 0.0)
                         .toFloat().coerceIn(-100f, 100f),
                     detailSharpen = o.optDouble("detailSharpen", 0.0)
                         .toFloat().coerceIn(0f, 100f),

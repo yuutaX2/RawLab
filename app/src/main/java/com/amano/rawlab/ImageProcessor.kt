@@ -45,7 +45,15 @@ object ImageProcessor {
         p: EditParams,
         active: (() -> Boolean)? = null
     ): Bitmap {
-        val geo = applyGeometry(src, p)
+        // Lens geometry corrections (v0.17) run first, on the
+        // full frame, before rotation / crop: they describe
+        // the capture optics, not the edited framing.
+        val warped = if (LensCorrector.hasLensEdits(p)) {
+            LensCorrector.apply(src, p, active)
+        } else {
+            src
+        }
+        val geo = applyGeometry(warped, p)
         if (p.hasNoPixelEdits()) return geo
         val w = geo.width
         val h = geo.height
