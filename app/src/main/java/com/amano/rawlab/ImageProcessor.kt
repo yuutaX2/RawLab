@@ -728,6 +728,18 @@ object ImageProcessor {
         val p5 = percentile(0.05)
         val p95 = percentile(0.95)
         val p99 = percentile(0.99)
+        // Low-key (night) detection (v0.17.1): when a large
+        // share of the frame is genuinely dark, the scene is
+        // MEANT to be dark. Aiming its median at a daylight
+        // target blasts the mood away and lifts the noise
+        // floor, so the exposure target and most strengths
+        // ease off as the dark share grows. Daylight samples
+        // measure a dark share of 0.02-0.05 (unaffected); a
+        // night street scene measures 0.35+.
+        var darkCount = 0L
+        for (i in 0 until 40) darkCount += bins[i]
+        val darkFrac = darkCount / total
+        val lowKey = ((darkFrac - 0.22) / 0.23).coerceIn(0.0, 1.0)
         // Strengths retuned in v0.16.1: the first tuning read as
         // "extreme" on real scenes - the point stretches and the
         // contrast compounded with the standard profile into
@@ -736,18 +748,27 @@ object ImageProcessor {
         // and the shadow lift starts a little earlier so a
         // large dark area keeps some detail instead of going
         // pitch black.
+        val exposureTarget = 112.0 - 44.0 * lowKey
+        val exposureStrength = 0.8 - 0.25 * lowKey
         val exposure = if (median > 0) {
-            (log2(112.0 / median.toDouble()) * 0.8).toFloat()
-                .coerceIn(-1.2f, 1.2f)
+            (log2(exposureTarget / median.toDouble()) * exposureStrength)
+                .toFloat().coerceIn(-1.2f, 1.2f)
         } else {
             // More than half of the sample is pure black; give
             // a strong lift rather than dividing by zero.
-            1.2f
+            (1.2 - 0.6 * lowKey).toFloat()
         }
-        val shadows = ((36 - p5) * 1.1).toFloat().coerceIn(0f, 60f)
+        val shadows = (((36 - p5) * 1.1) * (1.0 - 0.55 * lowKey))
+            .toFloat().coerceIn(0f, 60f)
         val highlights = (-(p95 - 230) * 1.3).toFloat().coerceIn(-55f, 0f)
         val spread = p95 - p5
-        val contrast = ((185 - spread) * 0.15).toFloat().coerceIn(-10f, 25f)
+        val contrastRaw = ((185 - spread) * 0.15).toFloat()
+            .coerceIn(-10f, 25f)
+        val contrast = if (contrastRaw > 0f) {
+            (contrastRaw * (1.0 - 0.3 * lowKey)).toFloat()
+        } else {
+            contrastRaw
+        }
         val blacks = if (p1 > 12) {
             (-(p1 - 12) * 0.5).toFloat().coerceIn(-25f, 0f)
         } else {
@@ -760,7 +781,8 @@ object ImageProcessor {
         }
         val avgSat = if (satCount > 0) satSum / satCount else 0.0
         val vibrance = if (avgSat < 0.16) {
-            ((0.16 - avgSat) * 160.0).toFloat().coerceIn(0f, 25f)
+            (((0.16 - avgSat) * 160.0) * (1.0 - 0.4 * lowKey))
+                .toFloat().coerceIn(0f, 25f)
         } else {
             0f
         }
@@ -782,10 +804,14 @@ object ImageProcessor {
                 val tSolved = (lnRg - lnBg) / lnTempSpan
                 val uSolved = (lnRg - tSolved * ln(1.6)) / lnTintSpan
                 // 75% strength: a full neutralisation often
-                // looks sterile on real scenes.
-                temperature = (tSolved * 0.75 * 100.0).toFloat()
+                // looks sterile on real scenes. Night scenes
+                // ease off further (v0.17.1): city light is
+                // warm on purpose, and gray-world would fight
+                // it for no benefit.
+                val wbStrength = 0.75 * (1.0 - 0.4 * lowKey)
+                temperature = (tSolved * wbStrength * 100.0).toFloat()
                     .coerceIn(-60f, 60f)
-                tint = (uSolved * 0.75 * 100.0).toFloat()
+                tint = (uSolved * wbStrength * 100.0).toFloat()
                     .coerceIn(-60f, 60f)
             }
         }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -1759,7 +1760,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.17", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.17.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -1774,37 +1775,54 @@ private fun RawLabScreen() {
                 onClick = { redoEdit() }
             )
             Spacer(modifier = Modifier.weight(1f))
-            if (loaded != null) {
-                TextButton(
-                    onClick = { showInfoDialog = true },
-                    enabled = !cropMode
-                ) {
-                    Text("情報")
-                }
-                TextButton(
-                    onClick = { closePhoto() },
-                    enabled = !cropMode
-                ) {
-                    Text("閉じる")
-                }
-            }
+            // Only 開く and the primary 書き出し live on the top
+            // row (v0.17.1): with 情報 / 閉じる / リセット also
+            // here, the row overflowed on narrow screens and
+            // the export button was pushed off-screen entirely.
+            // The secondary actions moved to the sub row below.
             TextButton(
                 onClick = { launcher.launch(arrayOf("image/*", "application/octet-stream")) },
-                enabled = !cropMode
+                enabled = !cropMode,
+                contentPadding = PaddingValues(horizontal = 8.dp)
             ) {
-                Text("開く")
-            }
-            TextButton(
-                onClick = { applyCommitted(EditParams()) },
-                enabled = loaded != null && !cropMode
-            ) {
-                Text("リセット")
+                Text("開く", maxLines = 1)
             }
             FilledTonalButton(
                 onClick = { showExportDialog = true },
                 enabled = edited != null && !cropMode && !exporting
             ) {
-                Text("書き出し")
+                Text("書き出し", maxLines = 1)
+            }
+        }
+        if (loaded != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { showInfoDialog = true },
+                    enabled = !cropMode,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text("情報", fontSize = 12.sp, maxLines = 1)
+                }
+                TextButton(
+                    onClick = { closePhoto() },
+                    enabled = !cropMode,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text("閉じる", fontSize = 12.sp, maxLines = 1)
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = { applyCommitted(EditParams()) },
+                    enabled = !cropMode,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text("リセット", fontSize = 12.sp, maxLines = 1)
+                }
             }
         }
 
