@@ -53,20 +53,51 @@ object ProfileProcessor {
     private fun buildLut(): IntArray {
         val lut = IntArray(256)
         for (x in 0 until 256) {
-            val t = x / 255.0
-            var y = 1.0
-            for (i in 0 until CURVE_POINTS.size - 1) {
-                val (x0, y0) = CURVE_POINTS[i]
-                val (x1, y1) = CURVE_POINTS[i + 1]
-                if (t <= x1) {
-                    val f = if (x1 > x0) (t - x0) / (x1 - x0) else 0.0
-                    y = y0 + (y1 - y0) * f
-                    break
-                }
-            }
-            lut[x] = (y * 255.0).roundToInt().coerceIn(0, 255)
+            lut[x] = (curveAt(x / 255.0) * 255.0).roundToInt().coerceIn(0, 255)
         }
         return lut
+    }
+
+    /** The tone curve at input [t] (0..1), piecewise linear. */
+    private fun curveAt(t: Double): Double {
+        var y = 1.0
+        for (i in 0 until CURVE_POINTS.size - 1) {
+            val (x0, y0) = CURVE_POINTS[i]
+            val (x1, y1) = CURVE_POINTS[i + 1]
+            if (t <= x1) {
+                val f = if (x1 > x0) (t - x0) / (x1 - x0) else 0.0
+                y = y0 + (y1 - y0) * f
+                break
+            }
+        }
+        return y
+    }
+
+    /**
+     * 16-bit counterpart of [apply] for the high-bit-depth export
+     * (v0.18): the same curve and saturation lift, evaluated on
+     * all 65536 levels instead of through the 256-entry LUT.
+     * Works IN PLACE on [img] and returns it.
+     */
+    fun apply16(img: Image16): Image16 {
+        val lut = DoubleArray(65536) { v -> curveAt(v / 65535.0) * 65535.0 }
+        val d = img.data
+        ParallelRunner.runRanges(img.width * img.height) { from, until ->
+            for (i in from until until) {
+                val s = i * 3
+                val r = lut[d[s].toInt() and 0xFFFF]
+                val g = lut[d[s + 1].toInt() and 0xFFFF]
+                val b = lut[d[s + 2].toInt() and 0xFFFF]
+                val luma = 0.299 * r + 0.587 * g + 0.114 * b
+                d[s] = (luma + (r - luma) * SATURATION).roundToInt()
+                    .coerceIn(0, 65535).toShort()
+                d[s + 1] = (luma + (g - luma) * SATURATION).roundToInt()
+                    .coerceIn(0, 65535).toShort()
+                d[s + 2] = (luma + (b - luma) * SATURATION).roundToInt()
+                    .coerceIn(0, 65535).toShort()
+            }
+        }
+        return img
     }
 
     /** Returns a new bitmap with the profile applied. */

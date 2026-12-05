@@ -3,11 +3,16 @@ package com.amano.rawlab
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import kotlinx.coroutines.CancellationException
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Pixel-level edit application for the (already downscaled) working
@@ -73,113 +78,21 @@ object ImageProcessor {
             return encodeLut[idx]
         }
 
-        val exposureMul = 2.0.pow(p.exposure.toDouble())
-        val contrastFactor = 1.0 + p.contrast / 100.0 * 0.7
-        // Contrast pivot in linear space: middle gray (~0.18).
-        val contrastPivot = 0.18
-        // White / black point mapping for the whites and blacks
-        // sliders, scaled for linear values (a linear-space range
-        // needs smaller offsets than the old gamma-space mapping).
-        val blackPoint = -p.blacks / 100.0 * 0.05
-        var whitePoint = 1.0 - p.whites / 100.0 * 0.30
-        if (whitePoint < blackPoint + 0.1) whitePoint = blackPoint + 0.1
-        val levelRange = whitePoint - blackPoint
-        // White balance gains, exponential so the slider feels even
-        // across its range. Temperature +100 gives roughly
-        // R x1.6 / B x0.55; -100 gives the inverse direction.
-        val tempT = p.temperature / 100.0
-        val tempR = 1.6.pow(tempT)
-        val tempB = 0.55.pow(tempT)
-        // Tint: positive adds magenta (green down, red/blue up).
-        val tintT = p.tint / 100.0
-        val tintG = 0.72.pow(tintT)
-        val tintRB = 1.18.pow(tintT)
-        val satBase = p.saturation / 100.0
-        val vibBase = p.vibrance / 100.0
-        // Dehaze (v0.9), a per-pixel approximation of the usual
-        // dark-channel dehaze: for a positive slider each channel
-        // is stretched away from a raised dark point,
-        // v' = (v - d) / (1 - d) with d up to 0.12 in linear
-        // space, which deepens the blacks and (through the
-        // saturation coupling below) restores colour; for a
-        // negative slider the channels are pulled toward a hazy
-        // mid gray, v' = v * (1 - k) + 0.18 * k with k up to 0.6,
-        // which ADDS haze. Both branches are strictly monotonic
-        // in v (slopes 1 / (1 - d) > 0 and 1 - k >= 0.4 > 0) and
-        // both are the identity at a 0 slider.
-        val dehazeT = p.dehaze / 100.0
-        val dehazeDark = if (dehazeT > 0.0) dehazeT * 0.12 else 0.0
-        val dehazeLift = if (dehazeT < 0.0) -dehazeT * 0.6 else 0.0
-        val shadowAmt = p.shadows / 100.0 * 0.35
-        val highlightAmt = p.highlights / 100.0 * 0.35
-        // Parametric tone curve LUT (linear in -> linear out),
-        // built once per apply() call; null when all four curve
-        // sliders are neutral, which keeps the default path exact.
-        val curveLut = if (p.hasNoCurveEdits()) null else buildToneCurveLut(p)
-        // HSL colour mixer (v0.6): per-band adjustments, already
-        // scaled to -1..+1. Bands whose stored list is short read
-        // as 0, matching EditParams' normalization.
-        val hslActive = !p.hasNoHslEdits()
-        val hslHueAdj = DoubleArray(8) { idx ->
-            p.hslHue.getOrElse(idx) { 0f } / 100.0
-        }
-        val hslSatAdj = DoubleArray(8) { idx ->
-            p.hslSat.getOrElse(idx) { 0f } / 100.0
-        }
-        val hslLumAdj = DoubleArray(8) { idx ->
-            p.hslLum.getOrElse(idx) { 0f } / 100.0
-        }
-        // Colour grading (v0.6): index 0 = shadows, 1 = midtones,
-        // 2 = highlights. A range with saturation 0 is skipped in
-        // the loop, so hasNoGradingEdits() only looks at those.
-        val gradingActive = !p.hasNoGradingEdits()
-        val gradeHue = doubleArrayOf(
-            p.gradeShadowHue.toDouble(),
-            p.gradeMidHue.toDouble(),
-            p.gradeHighHue.toDouble()
-        )
-        val gradeSat = doubleArrayOf(
-            p.gradeShadowSat.toDouble(),
-            p.gradeMidSat.toDouble(),
-            p.gradeHighSat.toDouble()
-        )
-        // Manual vignette correction (v0.7): radial gain in
-        // gamma space, factor = 1 + amt * (dx^2 + dy^2) / 2 with
-        // dx / dy the -1..+1 position across the image, so the
-        // center is exactly 1 and the corners reach 1 +/- 0.75
-        // at a +/-100 slider. The squared terms are separable,
-        // so one array per axis is enough. Skipped at 0.
-        val vignetteActive = p.vignette != 0f
-        val vignetteAmt = p.vignette / 100.0 * 0.75
-        val vigColTerm = if (vignetteActive) {
-            DoubleArray(w) { x ->
-                val dx = (x + 0.5) / w * 2.0 - 1.0
-                dx * dx
-            }
-        } else {
-            null
-        }
-        val vigRowTerm = if (vignetteActive) {
-            DoubleArray(h) { y ->
-                val dy = (y + 0.5) / h * 2.0 - 1.0
-                dy * dy
-            }
-        } else {
-            null
-        }
-        fun vignetteFactor(index: Int): Double {
-            val ct = vigColTerm ?: return 1.0
-            val rt = vigRowTerm ?: return 1.0
-            val pxX = index % w
-            val pxY = index / w
-            return 1.0 + vignetteAmt * (ct[pxX] + rt[pxY]) * 0.5
-        }
+        // The edit math itself lives in PixelEdit (v0.18), shared
+        // with the 16-bit export path (apply16), so both paths
+        // always compute the same formulas. This 8-bit loop keeps
+        // its original quantization points exactly: the LUT
+        // linearization, the 4096-step encode, and (for the HSL /
+        // grading branch) gamma values taken from the encoded
+        // bytes.
+        val pe = PixelEdit(p, w, h, fine = false)
 
         // The per-pixel body, factored into a range so it
         // can run split across CPU cores (v0.16). Every pixel
         // is independent (all shared inputs are read-only
         // LUTs and factors), so the bands cannot interfere.
         val processRange = { from: Int, until: Int ->
+            val rgb = DoubleArray(3)
             for (i in from until until) {
                 // Cooperative cancellation (v0.15): when a newer
                 // edit supersedes this render, abort within a few
@@ -190,89 +103,18 @@ object ImageProcessor {
                 val px = pixels[i]
                 val a = (px shr 24) and 0xFF
                 // Linearize.
-                var r = linearLut[(px shr 16) and 0xFF].toDouble()
-                var g = linearLut[(px shr 8) and 0xFF].toDouble()
-                var b = linearLut[px and 0xFF].toDouble()
+                rgb[0] = linearLut[(px shr 16) and 0xFF].toDouble()
+                rgb[1] = linearLut[(px shr 8) and 0xFF].toDouble()
+                rgb[2] = linearLut[px and 0xFF].toDouble()
 
-                // White balance (temperature / tint) in linear space.
-                r *= tempR * tintRB
-                g *= tintG
-                b *= tempB * tintRB
+                pe.linearStage(rgb)
+                val r = rgb[0]
+                val g = rgb[1]
+                val b = rgb[2]
 
-                // Exposure: a plain multiplier, natural in linear space.
-                r *= exposureMul
-                g *= exposureMul
-                b *= exposureMul
-
-                // Whites / blacks levels.
-                r = (r - blackPoint) / levelRange
-                g = (g - blackPoint) / levelRange
-                b = (b - blackPoint) / levelRange
-
-                // Shadows / highlights, weighted by luminance.
-                val lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                val lumC = lum0.coerceIn(0.0, 1.0)
-                val shadowW = 1.0 - lumC
-                val shadowW2 = shadowW * shadowW
-                val highlightW2 = lumC * lumC
-                r += shadowAmt * shadowW2 * (1.0 - r.coerceIn(0.0, 1.0)) * 0.6 +
-                    highlightAmt * highlightW2 * r.coerceIn(0.0, 1.0) * 0.6
-                g += shadowAmt * shadowW2 * (1.0 - g.coerceIn(0.0, 1.0)) * 0.6 +
-                    highlightAmt * highlightW2 * g.coerceIn(0.0, 1.0) * 0.6
-                b += shadowAmt * shadowW2 * (1.0 - b.coerceIn(0.0, 1.0)) * 0.6 +
-                    highlightAmt * highlightW2 * b.coerceIn(0.0, 1.0) * 0.6
-
-                // Contrast around linear middle gray.
-                r = (r - contrastPivot) * contrastFactor + contrastPivot
-                g = (g - contrastPivot) * contrastFactor + contrastPivot
-                b = (b - contrastPivot) * contrastFactor + contrastPivot
-
-                // Parametric tone curve, after contrast (v0.5). The
-                // LUT is indexed by the linear value, like encode().
-                if (curveLut != null) {
-                    r = curveLut[
-                        (r.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
-                    ].toDouble()
-                    g = curveLut[
-                        (g.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
-                    ].toDouble()
-                    b = curveLut[
-                        (b.coerceIn(0.0, 1.0) * 4095.0).roundToInt()
-                    ].toDouble()
-                }
-
-                // Dehaze (v0.9): the dark-point stretch / haze lift
-                // described above, applied per channel after the
-                // tone curve. Skipped entirely at a 0 slider.
-                if (dehazeT > 0.0) {
-                    val denom = 1.0 - dehazeDark
-                    r = (r - dehazeDark) / denom
-                    g = (g - dehazeDark) / denom
-                    b = (b - dehazeDark) / denom
-                } else if (dehazeT < 0.0) {
-                    val keep = 1.0 - dehazeLift
-                    r = r * keep + 0.18 * dehazeLift
-                    g = g * keep + 0.18 * dehazeLift
-                    b = b * keep + 0.18 * dehazeLift
-                }
-
-                // Saturation and vibrance (vibrance spares already-saturated pixels).
-                // Dehaze couples into the saturation amount: positive
-                // dehaze restores colour (up to +0.30 of amount),
-                // negative dehaze washes it out symmetrically.
-                val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                val maxCh = maxOf(r, g, b)
-                val minCh = minOf(r, g, b)
-                val satNow = if (maxCh <= 0.0) 0.0 else (maxCh - minCh) / maxCh
-                val amount = 1.0 + satBase + dehazeT * 0.30 +
-                    vibBase * (1.0 - satNow)
-                r = lum + (r - lum) * amount
-                g = lum + (g - lum) * amount
-                b = lum + (b - lum) * amount
-
-                if (!hslActive && !gradingActive) {
-                    if (vignetteActive) {
-                        val vf = vignetteFactor(i)
+                if (!pe.postActive) {
+                    if (pe.vignetteActive) {
+                        val vf = pe.vignetteFactor(i)
                         pixels[i] = (a shl 24) or
                             ((encode(r) * vf).roundToInt()
                                 .coerceIn(0, 255) shl 16) or
@@ -287,114 +129,14 @@ object ImageProcessor {
                     // HSL mixer and colour grading (v0.6) work on the
                     // gamma-encoded values, i.e. exactly the bytes
                     // encode() would produce, as 0..1 doubles.
-                    var gr = encode(r) / 255.0
-                    var gg = encode(g) / 255.0
-                    var gb = encode(b) / 255.0
-                    // RGB -> HSL.
-                    val cmax = maxOf(gr, gg, gb)
-                    val cmin = minOf(gr, gg, gb)
-                    val cdiff = cmax - cmin
-                    var hh = 0.0
-                    var ss = 0.0
-                    var ll = (cmax + cmin) / 2.0
-                    if (cdiff > 0.0) {
-                        ss = if (ll > 0.5) {
-                            cdiff / (2.0 - cmax - cmin)
-                        } else {
-                            cdiff / (cmax + cmin)
-                        }
-                        hh = when (cmax) {
-                            gr -> 60.0 * ((gg - gb) / cdiff +
-                                if (gg < gb) 6.0 else 0.0)
-                            gg -> 60.0 * ((gb - gr) / cdiff + 2.0)
-                            else -> 60.0 * ((gr - gg) / cdiff + 4.0)
-                        }
-                    }
-                    // HSL colour mixer: the pixel's hue falls between
-                    // two band centers and the band weights split
-                    // linearly between them (see hslBandWeights), so
-                    // neighbouring bands blend smoothly. Achromatic
-                    // pixels (ss == 0) are left alone entirely, as a
-                    // mixer has no hue to act on there.
-                    if (hslActive && ss > 0.0) {
-                        val weights = hslBandWeights(hh)
-                        var hueMix = 0.0
-                        var satMix = 0.0
-                        var lumMix = 0.0
-                        for (k in 0 until 8) {
-                            hueMix += weights[k] * hslHueAdj[k]
-                            satMix += weights[k] * hslSatAdj[k]
-                            lumMix += weights[k] * hslLumAdj[k]
-                        }
-                        // Hue slider +/-100 maps to a +/-30 degree
-                        // shift; saturation scales multiplicatively;
-                        // luminance shifts by up to +/-0.25.
-                        hh = (hh + hueMix * 30.0 + 360.0) % 360.0
-                        ss = (ss * (1.0 + satMix)).coerceIn(0.0, 1.0)
-                        ll = (ll + lumMix * 0.25).coerceIn(0.0, 1.0)
-                    }
-                    // Colour grading: each tonal range pulls the
-                    // pixel's hue toward its target hue and raises
-                    // saturation, weighted by a Gaussian over the
-                    // lightness. Lightness itself is never touched,
-                    // and achromatic pixels DO take on colour (that
-                    // is the point of grading), starting from the
-                    // range's hue.
-                    if (gradingActive) {
-                        for (range in 0 until 3) {
-                            val rangeSat = gradeSat[range]
-                            if (rangeSat <= 0.0) continue
-                            val center = when (range) {
-                                0 -> 0.0
-                                1 -> 0.5
-                                else -> 1.0
-                            }
-                            val sigma = if (range == 1) 0.32 else 0.38
-                            val dist = (ll - center) / sigma
-                            val weight = exp(-0.5 * dist * dist)
-                            val strength = weight * rangeSat / 100.0
-                            if (strength <= 0.0) continue
-                            if (ss <= 0.0) {
-                                hh = gradeHue[range]
-                                ss = (strength * 0.6).coerceIn(0.0, 1.0)
-                            } else {
-                                var dh = gradeHue[range] - hh
-                                dh = (dh + 540.0) % 360.0 - 180.0
-                                hh = (hh + dh * strength * 0.75 + 360.0) % 360.0
-                                ss = (ss + (1.0 - ss) * strength * 0.85)
-                                    .coerceIn(0.0, 1.0)
-                            }
-                        }
-                    }
-                    // HSL -> RGB.
-                    if (ss <= 0.0) {
-                        gr = ll
-                        gg = ll
-                        gb = ll
-                    } else {
-                        val q = if (ll < 0.5) {
-                            ll * (1.0 + ss)
-                        } else {
-                            ll + ss - ll * ss
-                        }
-                        val p2 = 2.0 * ll - q
-                        val hn = hh / 360.0
-                        gr = hueChannel(p2, q, hn + 1.0 / 3.0)
-                        gg = hueChannel(p2, q, hn)
-                        gb = hueChannel(p2, q, hn - 1.0 / 3.0)
-                    }
-                    // Manual vignette (v0.7) is the last step, so
-                    // it scales the mixer's / grading's output too.
-                    if (vignetteActive) {
-                        val vf = vignetteFactor(i)
-                        gr *= vf
-                        gg *= vf
-                        gb *= vf
-                    }
+                    rgb[0] = encode(r) / 255.0
+                    rgb[1] = encode(g) / 255.0
+                    rgb[2] = encode(b) / 255.0
+                    pe.gammaStage(rgb, i)
                     pixels[i] = (a shl 24) or
-                        ((gr * 255.0).roundToInt().coerceIn(0, 255) shl 16) or
-                        ((gg * 255.0).roundToInt().coerceIn(0, 255) shl 8) or
-                        (gb * 255.0).roundToInt().coerceIn(0, 255)
+                        ((rgb[0] * 255.0).roundToInt().coerceIn(0, 255) shl 16) or
+                        ((rgb[1] * 255.0).roundToInt().coerceIn(0, 255) shl 8) or
+                        (rgb[2] * 255.0).roundToInt().coerceIn(0, 255)
                 }
             }
         }
@@ -403,6 +145,484 @@ object ImageProcessor {
         out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
     }
+
+    /**
+     * 16-bit counterpart of [apply] for the high-bit-depth export
+     * (v0.18): lens corrections, rotation / crop and the same
+     * PixelEdit formulas, with no 8-bit rounding anywhere - the
+     * linearization is exact per 16-bit level, the tone curve is
+     * a 65536-step interpolated LUT, and the gamma encode is
+     * computed directly. The HSL / grading stage reads the
+     * precise gamma values instead of 8-bit ones.
+     *
+     * Consumes [src]: the pixel stage writes into the geometry
+     * result, which is [src] itself when neither the lens nor the
+     * geometry step changes anything. The caller must not reuse
+     * [src] afterwards.
+     */
+    fun apply16(
+        src: Image16,
+        p: EditParams,
+        active: (() -> Boolean)? = null
+    ): Image16 {
+        val warped = if (LensCorrector.hasLensEdits(p)) {
+            LensCorrector.apply16(src, p, active)
+        } else {
+            src
+        }
+        val geo = applyGeometry16(warped, p)
+        if (p.hasNoPixelEdits()) return geo
+        val w = geo.width
+        val h = geo.height
+        val data = geo.data
+        val linear16 = linear16Lut()
+        val inv = 1.0 / 2.2
+        val pe = PixelEdit(p, w, h, fine = true)
+        val processRange = { from: Int, until: Int ->
+            val rgb = DoubleArray(3)
+            for (i in from until until) {
+                if (active != null && (i and 0xFFFF) == 0 && !active()) {
+                    throw CancellationException("edit superseded")
+                }
+                val d = i * 3
+                rgb[0] = linear16[data[d].toInt() and 0xFFFF]
+                rgb[1] = linear16[data[d + 1].toInt() and 0xFFFF]
+                rgb[2] = linear16[data[d + 2].toInt() and 0xFFFF]
+                pe.linearStage(rgb)
+                rgb[0] = rgb[0].coerceIn(0.0, 1.0).pow(inv)
+                rgb[1] = rgb[1].coerceIn(0.0, 1.0).pow(inv)
+                rgb[2] = rgb[2].coerceIn(0.0, 1.0).pow(inv)
+                if (pe.postActive || pe.vignetteActive) pe.gammaStage(rgb, i)
+                data[d] = (rgb[0] * 65535.0).roundToInt().coerceIn(0, 65535).toShort()
+                data[d + 1] = (rgb[1] * 65535.0).roundToInt().coerceIn(0, 65535).toShort()
+                data[d + 2] = (rgb[2] * 65535.0).roundToInt().coerceIn(0, 65535).toShort()
+            }
+        }
+        ParallelRunner.runRanges(w * h, processRange)
+        return geo
+    }
+
+    /** 16-bit level -> linear value (gamma 2.2), all 65536 levels. */
+    internal fun linear16Lut(): DoubleArray {
+        val lut = LINEAR16
+        if (lut != null) return lut
+        val built = DoubleArray(65536) { i -> (i / 65535.0).pow(2.2) }
+        LINEAR16 = built
+        return built
+    }
+
+    @Volatile
+    private var LINEAR16: DoubleArray? = null
+
+    /**
+     * The per-pixel edit formulas of [apply] / [apply16] (moved
+     * here from apply's loop in v0.18 so both bit depths share
+     * one implementation). Construct once per render; the two
+     * stage functions are pure and thread-safe, working on a
+     * caller-owned 3-element array:
+     *
+     * - [linearStage]: linear RGB in, linear RGB out - white
+     *   balance, exposure, levels, shadows / highlights,
+     *   contrast, tone curve, dehaze, saturation / vibrance.
+     * - [gammaStage]: gamma-encoded RGB (0..1) in and out - the
+     *   HSL mixer and colour grading when [postActive], then the
+     *   manual vignette when [vignetteActive]. Output is not
+     *   clamped; the caller clamps when it quantizes.
+     *
+     * [fine] selects the tone-curve LUT: false is the original
+     * 4096-step nearest lookup (8-bit path, bit-exact with
+     * earlier versions), true a 65536-step interpolated lookup
+     * that does not band in 16 bits.
+     */
+    private class PixelEdit(p: EditParams, private val w: Int, h: Int, private val fine: Boolean) {
+        private val exposureMul = 2.0.pow(p.exposure.toDouble())
+        private val contrastFactor = 1.0 + p.contrast / 100.0 * 0.7
+        // Contrast pivot in linear space: middle gray (~0.18).
+        private val contrastPivot = 0.18
+        // White / black point mapping for the whites and blacks
+        // sliders, scaled for linear values (a linear-space range
+        // needs smaller offsets than the old gamma-space mapping).
+        private val blackPoint = -p.blacks / 100.0 * 0.05
+        private val levelRange: Double
+        // White balance gains, exponential so the slider feels even
+        // across its range. Temperature +100 gives roughly
+        // R x1.6 / B x0.55; -100 gives the inverse direction.
+        private val tempR: Double
+        private val tempB: Double
+        // Tint: positive adds magenta (green down, red/blue up).
+        private val tintG: Double
+        private val tintRB: Double
+        private val satBase = p.saturation / 100.0
+        private val vibBase = p.vibrance / 100.0
+        // Dehaze (v0.9), a per-pixel approximation of the usual
+        // dark-channel dehaze: for a positive slider each channel
+        // is stretched away from a raised dark point,
+        // v' = (v - d) / (1 - d) with d up to 0.12 in linear
+        // space, which deepens the blacks and (through the
+        // saturation coupling below) restores colour; for a
+        // negative slider the channels are pulled toward a hazy
+        // mid gray, v' = v * (1 - k) + 0.18 * k with k up to 0.6,
+        // which ADDS haze. Both branches are strictly monotonic
+        // in v (slopes 1 / (1 - d) > 0 and 1 - k >= 0.4 > 0) and
+        // both are the identity at a 0 slider.
+        private val dehazeT = p.dehaze / 100.0
+        private val dehazeDark = if (dehazeT > 0.0) dehazeT * 0.12 else 0.0
+        private val dehazeLift = if (dehazeT < 0.0) -dehazeT * 0.6 else 0.0
+        private val shadowAmt = p.shadows / 100.0 * 0.35
+        private val highlightAmt = p.highlights / 100.0 * 0.35
+        // Parametric tone curve LUT (linear in -> linear out),
+        // built once per render; null when all four curve
+        // sliders are neutral, which keeps the default path exact.
+        private val curveLut: FloatArray? = if (p.hasNoCurveEdits()) {
+            null
+        } else {
+            buildToneCurveLut(p, if (fine) 65536 else 4096)
+        }
+        // HSL colour mixer (v0.6): per-band adjustments, already
+        // scaled to -1..+1. Bands whose stored list is short read
+        // as 0, matching EditParams' normalization.
+        private val hslActive = !p.hasNoHslEdits()
+        private val hslHueAdj = DoubleArray(8) { idx ->
+            p.hslHue.getOrElse(idx) { 0f } / 100.0
+        }
+        private val hslSatAdj = DoubleArray(8) { idx ->
+            p.hslSat.getOrElse(idx) { 0f } / 100.0
+        }
+        private val hslLumAdj = DoubleArray(8) { idx ->
+            p.hslLum.getOrElse(idx) { 0f } / 100.0
+        }
+        // Colour grading (v0.6): index 0 = shadows, 1 = midtones,
+        // 2 = highlights. A range with saturation 0 is skipped in
+        // the loop, so hasNoGradingEdits() only looks at those.
+        private val gradingActive = !p.hasNoGradingEdits()
+        private val gradeHue = doubleArrayOf(
+            p.gradeShadowHue.toDouble(),
+            p.gradeMidHue.toDouble(),
+            p.gradeHighHue.toDouble()
+        )
+        private val gradeSat = doubleArrayOf(
+            p.gradeShadowSat.toDouble(),
+            p.gradeMidSat.toDouble(),
+            p.gradeHighSat.toDouble()
+        )
+        /** True when the HSL mixer or colour grading is in use. */
+        val postActive = hslActive || gradingActive
+        // Manual vignette correction (v0.7): radial gain in
+        // gamma space, factor = 1 + amt * (dx^2 + dy^2) / 2 with
+        // dx / dy the -1..+1 position across the image, so the
+        // center is exactly 1 and the corners reach 1 +/- 0.75
+        // at a +/-100 slider. The squared terms are separable,
+        // so one array per axis is enough. Skipped at 0.
+        val vignetteActive = p.vignette != 0f
+        private val vignetteAmt = p.vignette / 100.0 * 0.75
+        private val vigColTerm: DoubleArray? = if (vignetteActive) {
+            DoubleArray(w) { x ->
+                val dx = (x + 0.5) / w * 2.0 - 1.0
+                dx * dx
+            }
+        } else {
+            null
+        }
+        private val vigRowTerm: DoubleArray? = if (vignetteActive) {
+            DoubleArray(h) { y ->
+                val dy = (y + 0.5) / h * 2.0 - 1.0
+                dy * dy
+            }
+        } else {
+            null
+        }
+
+        init {
+            var whitePoint = 1.0 - p.whites / 100.0 * 0.30
+            if (whitePoint < blackPoint + 0.1) whitePoint = blackPoint + 0.1
+            levelRange = whitePoint - blackPoint
+            val tempT = p.temperature / 100.0
+            tempR = 1.6.pow(tempT)
+            tempB = 0.55.pow(tempT)
+            val tintT = p.tint / 100.0
+            tintG = 0.72.pow(tintT)
+            tintRB = 1.18.pow(tintT)
+        }
+
+        fun vignetteFactor(index: Int): Double {
+            val ct = vigColTerm ?: return 1.0
+            val rt = vigRowTerm ?: return 1.0
+            val pxX = index % w
+            val pxY = index / w
+            return 1.0 + vignetteAmt * (ct[pxX] + rt[pxY]) * 0.5
+        }
+
+        private fun curve(v: Double): Double {
+            val lut = curveLut ?: return v
+            if (!fine) {
+                return lut[(v.coerceIn(0.0, 1.0) * 4095.0).roundToInt()].toDouble()
+            }
+            val x = v.coerceIn(0.0, 1.0) * 65535.0
+            val i0 = x.toInt().coerceAtMost(65534)
+            val f = x - i0
+            return lut[i0] + (lut[i0 + 1] - lut[i0]) * f
+        }
+
+        fun linearStage(rgb: DoubleArray) {
+            var r = rgb[0]
+            var g = rgb[1]
+            var b = rgb[2]
+
+            // White balance (temperature / tint) in linear space.
+            r *= tempR * tintRB
+            g *= tintG
+            b *= tempB * tintRB
+
+            // Exposure: a plain multiplier, natural in linear space.
+            r *= exposureMul
+            g *= exposureMul
+            b *= exposureMul
+
+            // Whites / blacks levels.
+            r = (r - blackPoint) / levelRange
+            g = (g - blackPoint) / levelRange
+            b = (b - blackPoint) / levelRange
+
+            // Shadows / highlights, weighted by luminance.
+            val lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            val lumC = lum0.coerceIn(0.0, 1.0)
+            val shadowW = 1.0 - lumC
+            val shadowW2 = shadowW * shadowW
+            val highlightW2 = lumC * lumC
+            r += shadowAmt * shadowW2 * (1.0 - r.coerceIn(0.0, 1.0)) * 0.6 +
+                highlightAmt * highlightW2 * r.coerceIn(0.0, 1.0) * 0.6
+            g += shadowAmt * shadowW2 * (1.0 - g.coerceIn(0.0, 1.0)) * 0.6 +
+                highlightAmt * highlightW2 * g.coerceIn(0.0, 1.0) * 0.6
+            b += shadowAmt * shadowW2 * (1.0 - b.coerceIn(0.0, 1.0)) * 0.6 +
+                highlightAmt * highlightW2 * b.coerceIn(0.0, 1.0) * 0.6
+
+            // Contrast around linear middle gray.
+            r = (r - contrastPivot) * contrastFactor + contrastPivot
+            g = (g - contrastPivot) * contrastFactor + contrastPivot
+            b = (b - contrastPivot) * contrastFactor + contrastPivot
+
+            // Parametric tone curve, after contrast (v0.5). The
+            // LUT is indexed by the linear value, like encode().
+            if (curveLut != null) {
+                r = curve(r)
+                g = curve(g)
+                b = curve(b)
+            }
+
+            // Dehaze (v0.9): the dark-point stretch / haze lift
+            // described above, applied per channel after the
+            // tone curve. Skipped entirely at a 0 slider.
+            if (dehazeT > 0.0) {
+                val denom = 1.0 - dehazeDark
+                r = (r - dehazeDark) / denom
+                g = (g - dehazeDark) / denom
+                b = (b - dehazeDark) / denom
+            } else if (dehazeT < 0.0) {
+                val keep = 1.0 - dehazeLift
+                r = r * keep + 0.18 * dehazeLift
+                g = g * keep + 0.18 * dehazeLift
+                b = b * keep + 0.18 * dehazeLift
+            }
+
+            // Saturation and vibrance (vibrance spares already-saturated pixels).
+            // Dehaze couples into the saturation amount: positive
+            // dehaze restores colour (up to +0.30 of amount),
+            // negative dehaze washes it out symmetrically.
+            val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            val maxCh = maxOf(r, g, b)
+            val minCh = minOf(r, g, b)
+            // Clamped to 0..1 (v0.18): after levels / contrast /
+            // dehaze a dark pixel can carry a negative channel,
+            // and the unclamped ratio then exploded (thousands),
+            // turning the vibrance term into a huge multiplier
+            // that blew near-black noise up to pure colours. For
+            // non-negative channels the ratio is already within
+            // 0..1, so ordinary pixels are unchanged.
+            val satNow = if (maxCh <= 0.0) 0.0 else ((maxCh - minCh) / maxCh).coerceIn(0.0, 1.0)
+            val amount = 1.0 + satBase + dehazeT * 0.30 +
+                vibBase * (1.0 - satNow)
+            rgb[0] = lum + (r - lum) * amount
+            rgb[1] = lum + (g - lum) * amount
+            rgb[2] = lum + (b - lum) * amount
+        }
+
+        fun gammaStage(rgb: DoubleArray, index: Int) {
+            var gr = rgb[0]
+            var gg = rgb[1]
+            var gb = rgb[2]
+            if (postActive) {
+                // RGB -> HSL.
+                val cmax = maxOf(gr, gg, gb)
+                val cmin = minOf(gr, gg, gb)
+                val cdiff = cmax - cmin
+                var hh = 0.0
+                var ss = 0.0
+                var ll = (cmax + cmin) / 2.0
+                if (cdiff > 0.0) {
+                    ss = if (ll > 0.5) {
+                        cdiff / (2.0 - cmax - cmin)
+                    } else {
+                        cdiff / (cmax + cmin)
+                    }
+                    hh = when (cmax) {
+                        gr -> 60.0 * ((gg - gb) / cdiff +
+                            if (gg < gb) 6.0 else 0.0)
+                        gg -> 60.0 * ((gb - gr) / cdiff + 2.0)
+                        else -> 60.0 * ((gr - gg) / cdiff + 4.0)
+                    }
+                }
+                // HSL colour mixer: the pixel's hue falls between
+                // two band centers and the band weights split
+                // linearly between them (see hslBandWeights), so
+                // neighbouring bands blend smoothly. Achromatic
+                // pixels (ss == 0) are left alone entirely, as a
+                // mixer has no hue to act on there.
+                //
+                // Near-neutral fade-in (v0.18): a nearly gray pixel
+                // has a meaningless, noise-driven hue, and applying
+                // the full band adjustment for that random hue
+                // turned sensor noise into luminance / colour
+                // speckle. The adjustment now fades in with the
+                // chroma (max - min channel, which unlike the HSL
+                // saturation stays small for near-white and
+                // near-black noise) over 0..NEUTRAL_FADE, so it is
+                // continuous at gray; from NEUTRAL_FADE up it is
+                // exactly the earlier formula.
+                if (hslActive && ss > 0.0) {
+                    val weights = hslBandWeights(hh)
+                    var hueMix = 0.0
+                    var satMix = 0.0
+                    var lumMix = 0.0
+                    for (k in 0 until 8) {
+                        hueMix += weights[k] * hslHueAdj[k]
+                        satMix += weights[k] * hslSatAdj[k]
+                        lumMix += weights[k] * hslLumAdj[k]
+                    }
+                    val fade = (cdiff / NEUTRAL_FADE).coerceAtMost(1.0)
+                    // Hue slider +/-100 maps to a +/-30 degree
+                    // shift; saturation scales multiplicatively;
+                    // luminance shifts by up to +/-0.25.
+                    hh = (hh + hueMix * 30.0 * fade + 360.0) % 360.0
+                    ss = (ss * (1.0 + satMix * fade)).coerceIn(0.0, 1.0)
+                    ll = (ll + lumMix * 0.25 * fade).coerceIn(0.0, 1.0)
+                }
+                // Colour grading: each tonal range pulls the
+                // pixel's hue toward its target hue and raises
+                // saturation, weighted by a Gaussian over the
+                // lightness. Lightness itself is never touched,
+                // and achromatic pixels DO take on colour (that
+                // is the point of grading), starting from the
+                // range's hue.
+                if (gradingActive) {
+                    for (range in 0 until 3) {
+                        val rangeSat = gradeSat[range]
+                        if (rangeSat <= 0.0) continue
+                        val center = when (range) {
+                            0 -> 0.0
+                            1 -> 0.5
+                            else -> 1.0
+                        }
+                        val sigma = if (range == 1) 0.32 else 0.38
+                        val dist = (ll - center) / sigma
+                        val weight = exp(-0.5 * dist * dist)
+                        val strength = weight * rangeSat / 100.0
+                        if (strength <= 0.0) continue
+                        // A gray pixel takes the range's hue; a
+                        // coloured one is pulled toward it. Between
+                        // the two (chroma 0..NEUTRAL_FADE) the
+                        // results are blended as chroma vectors
+                        // (v0.18), so a nearly gray pixel no longer
+                        // keeps its random noise hue at full grading
+                        // saturation - the speckle that made near-
+                        // neutral areas blotchy.
+                        val achroS = (strength * 0.6).coerceIn(0.0, 1.0)
+                        if (ss <= 0.0) {
+                            hh = gradeHue[range]
+                            ss = achroS
+                        } else {
+                            var dh = gradeHue[range] - hh
+                            dh = (dh + 540.0) % 360.0 - 180.0
+                            // Opposite-hue taper (v0.18): at 180
+                            // degrees from the target the shortest
+                            // way round flips side, so pixels just
+                            // either side of the opposite hue were
+                            // pulled in opposite directions (a sky
+                            // at ~210 graded toward orange 30 split
+                            // into cyan and blue blotches). The
+                            // pull now eases to 0 between 120 and
+                            // 180 degrees away; up to 120 it is
+                            // unchanged.
+                            val adh = abs(dh)
+                            val taper = if (adh <= 120.0) {
+                                1.0
+                            } else {
+                                0.5 * (1.0 + cos(Math.PI * (adh - 120.0) / 60.0))
+                            }
+                            val chromH = (hh + dh * strength * 0.75 * taper + 360.0) % 360.0
+                            val chromS = (ss + (1.0 - ss) * strength * 0.85)
+                                .coerceIn(0.0, 1.0)
+                            // Current chroma of the pixel (HSL
+                            // saturation scaled back by lightness).
+                            val chroma = ss * (1.0 - abs(2.0 * ll - 1.0))
+                            if (chroma >= NEUTRAL_FADE) {
+                                hh = chromH
+                                ss = chromS
+                            } else {
+                                val t = chroma / NEUTRAL_FADE
+                                val a0 = Math.toRadians(gradeHue[range])
+                                val a1 = Math.toRadians(chromH)
+                                val vx = achroS * cos(a0) * (1.0 - t) + chromS * cos(a1) * t
+                                val vy = achroS * sin(a0) * (1.0 - t) + chromS * sin(a1) * t
+                                ss = hypot(vx, vy).coerceIn(0.0, 1.0)
+                                hh = if (ss > 0.0) {
+                                    (Math.toDegrees(atan2(vy, vx)) + 360.0) % 360.0
+                                } else {
+                                    gradeHue[range]
+                                }
+                            }
+                        }
+                    }
+                }
+                // HSL -> RGB.
+                if (ss <= 0.0) {
+                    gr = ll
+                    gg = ll
+                    gb = ll
+                } else {
+                    val q = if (ll < 0.5) {
+                        ll * (1.0 + ss)
+                    } else {
+                        ll + ss - ll * ss
+                    }
+                    val p2 = 2.0 * ll - q
+                    val hn = hh / 360.0
+                    gr = hueChannel(p2, q, hn + 1.0 / 3.0)
+                    gg = hueChannel(p2, q, hn)
+                    gb = hueChannel(p2, q, hn - 1.0 / 3.0)
+                }
+            }
+            // Manual vignette (v0.7) is the last step, so
+            // it scales the mixer's / grading's output too.
+            if (vignetteActive) {
+                val vf = vignetteFactor(index)
+                gr *= vf
+                gg *= vf
+                gb *= vf
+            }
+            rgb[0] = gr
+            rgb[1] = gg
+            rgb[2] = gb
+        }
+    }
+
+    /**
+     * Chroma (max - min of the gamma-encoded channels, 0..1) below
+     * which the HSL mixer and colour grading fade in instead of
+     * acting at full strength (v0.18): pixels this close to gray
+     * (about 10 of 255 levels) have no reliable hue. Above it both
+     * tools behave exactly as before.
+     */
+    private const val NEUTRAL_FADE = 0.04
 
     /**
      * Center hues (degrees) of the 8 HSL mixer bands: red,
@@ -493,23 +713,26 @@ object ImageProcessor {
     }
 
     /**
-     * Builds the tone curve as a 4096-step LUT indexed by the
+     * Builds the tone curve as a [size]-step LUT indexed by the
      * LINEAR channel value (same indexing as the gamma encode in
      * apply()). The curve itself is evaluated in gamma space:
      * x = v^(1/2.2), y = clamp(x + delta(x)), out = y^2.2.
      * A running maximum over the LUT entries guarantees the
      * sampled curve is non-decreasing even at extreme slider
      * combinations; the endpoints are pinned to 0 and 1.
+     * The 8-bit path uses 4096 steps (as before v0.18); the
+     * 16-bit export path uses 65536 with interpolation.
      */
-    private fun buildToneCurveLut(p: EditParams): FloatArray {
+    private fun buildToneCurveLut(p: EditParams, size: Int = 4096): FloatArray {
         val sh = p.curveShadows / 100.0
         val dk = p.curveDarks / 100.0
         val lt = p.curveLights / 100.0
         val hi = p.curveHighlights / 100.0
-        val lut = FloatArray(4096)
+        val last = size - 1
+        val lut = FloatArray(size)
         var runningMax = 0.0
-        for (i in 0 until 4096) {
-            val v = i / 4095.0
+        for (i in 0 until size) {
+            val v = i / last.toDouble()
             val x = v.pow(1.0 / 2.2)
             val y = (x + toneCurveDelta(x, sh, dk, lt, hi)).coerceIn(0.0, 1.0)
             var out = y.pow(2.2)
@@ -521,7 +744,7 @@ object ImageProcessor {
             lut[i] = out.toFloat()
         }
         lut[0] = 0f
-        lut[4095] = 1f
+        lut[last] = 1f
         return lut
     }
 
@@ -541,13 +764,29 @@ object ImageProcessor {
             )
             bmp = rotated
         }
+        val rect = cropRectPx(bmp.width, bmp.height, p) ?: return bmp
+        return Bitmap.createBitmap(bmp, rect[0], rect[1], rect[2], rect[3])
+    }
+
+    /** 16-bit counterpart of [applyGeometry] (v0.18), same framing. */
+    private fun applyGeometry16(src: Image16, p: EditParams): Image16 {
+        val rotated = src.rotated(p.rotation)
+        val rect = cropRectPx(rotated.width, rotated.height, p) ?: return rotated
+        return rotated.cropped(rect[0], rect[1], rect[2], rect[3])
+    }
+
+    /**
+     * The crop of [p] in pixels for a [w] x [h] (post-rotation)
+     * image, as (left, top, width, height); null when the crop
+     * covers the whole image. Shared by both bit depths so their
+     * framing is always identical.
+     */
+    private fun cropRectPx(w: Int, h: Int, p: EditParams): IntArray? {
         val cl = p.cropLeft.coerceIn(0f, 1f)
         val ct = p.cropTop.coerceIn(0f, 1f)
         val cr = p.cropRight.coerceIn(0f, 1f)
         val cb = p.cropBottom.coerceIn(0f, 1f)
-        if (cl <= 0f && ct <= 0f && cr >= 1f && cb >= 1f) return bmp
-        val w = bmp.width
-        val h = bmp.height
+        if (cl <= 0f && ct <= 0f && cr >= 1f && cb >= 1f) return null
         var left = (cl * w).roundToInt().coerceIn(0, w - 1)
         var top = (ct * h).roundToInt().coerceIn(0, h - 1)
         var right = (cr * w).roundToInt().coerceIn(left + 1, w)
@@ -560,7 +799,7 @@ object ImageProcessor {
             top = 0
             bottom = h
         }
-        return Bitmap.createBitmap(bmp, left, top, right - left, bottom - top)
+        return intArrayOf(left, top, right - left, bottom - top)
     }
 
     /**
@@ -630,6 +869,47 @@ object ImageProcessor {
             }
             out.setPixels(bandOut, 0, w, 0, y0, w, y1 - y0)
             y0 = y1
+        }
+        return out
+    }
+
+    /**
+     * 16-bit counterpart of [applyOutputSharpening] (v0.18): the
+     * same 3x3 unsharp mask and amounts, on 16-bit values.
+     * Returns a new image; [src] is left untouched.
+     */
+    fun applyOutputSharpening16(src: Image16, level: Int): Image16 {
+        if (level <= 0) return src
+        val amount = when (level) {
+            1 -> 0.35
+            2 -> 0.7
+            else -> 1.1
+        }
+        val w = src.width
+        val h = src.height
+        if (w < 3 || h < 3) return src
+        val out = Image16(w, h)
+        val sd = src.data
+        val od = out.data
+        ParallelRunner.runRanges(h, 32) { y0, y1 ->
+            for (y in y0 until y1) {
+                for (x in 0 until w) {
+                    for (c in 0 until 3) {
+                        var sum = 0
+                        for (dy in -1..1) {
+                            val gy = (y + dy).coerceIn(0, h - 1)
+                            for (dx in -1..1) {
+                                val gx = (x + dx).coerceIn(0, w - 1)
+                                sum += sd[(gy * w + gx) * 3 + c].toInt() and 0xFFFF
+                            }
+                        }
+                        val d = (y * w + x) * 3 + c
+                        val center = sd[d].toInt() and 0xFFFF
+                        od[d] = (center + amount * (center - sum / 9.0)).roundToInt()
+                            .coerceIn(0, 65535).toShort()
+                    }
+                }
+            }
         }
         return out
     }

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import kotlin.math.abs
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -1309,17 +1310,122 @@ object DngParser {
         useColorMatrix: Boolean = true,
         useGainMap: Boolean = true
     ): Bitmap? {
-        if (!info.isUncompressedRaw) return null
-        val bits = info.bitsPerSample
-        if (bits != 8 && bits != 10 && bits != 12 && bits != 14 && bits != 16) return null
-        val w = info.width
-        val h = info.height
-        if (w < 2 || h < 2) return null
-        val little = bytes[0] == 'I'.code.toByte()
-        val reader = TiffReader(bytes, little)
-        val rps = if (info.rowsPerStrip > 0) info.rowsPerStrip else h
+        val dev = FullResDeveloper.create(bytes, info, useColorMatrix, useGainMap)
+            ?: return null
+        val w = dev.w
+        val h = dev.h
+        val rowsPerBand = if (bandRows > 0) bandRows else 512
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val band = IntArray(w * minOf(rowsPerBand, h))
+        var y0 = 0
+        while (y0 < h) {
+            val bandH = minOf(rowsPerBand, h - y0)
+            // Rows are independent (the demosaic reads the RAW
+            // samples, never neighbouring output pixels), so a
+            // band's rows split across cores (v0.18).
+            ParallelRunner.runRanges(bandH, 16) { r0, r1 ->
+                val rgb = DoubleArray(3)
+                for (yy in r0 until r1) {
+                    val y = y0 + yy
+                    for (x in 0 until w) {
+                        dev.developPixel(x, y, rgb)
+                        val ri = (rgb[0].pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
+                        val gi = (rgb[1].pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
+                        val bi = (rgb[2].pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
+                        band[yy * w + x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+                    }
+                }
+            }
+            bmp.setPixels(band, 0, w, 0, y0, w, bandH)
+            y0 += bandH
+        }
+        return bmp
+    }
 
-        fun sampleAt(x: Int, y: Int): Double {
+    /**
+     * Full-resolution development straight into 16 bits per
+     * channel, for the high-bit-depth export (v0.18). The same
+     * FullResDeveloper as [developFullResolution] - identical
+     * demosaic, GainMap, white balance, highlight desaturation and
+     * colour matrix - but each channel is gamma-encoded to the
+     * nearest of 65536 levels instead of truncated to 256, so the
+     * sensor's 10 to 14 bits of tonal precision survive.
+     *
+     * The result is in sensor orientation (apply
+     * [Image16.oriented] with the Orientation tag, as the 8-bit
+     * path does with applyOrientation). Returns null outside the
+     * supported scope. The 6-bytes-per-pixel allocation can throw
+     * OutOfMemoryError; that is left to the caller, which falls
+     * back to the 8-bit export.
+     */
+    fun developFullResolution16(
+        bytes: ByteArray,
+        info: DngInfo,
+        useColorMatrix: Boolean = true,
+        useGainMap: Boolean = true
+    ): Image16? {
+        val dev = FullResDeveloper.create(bytes, info, useColorMatrix, useGainMap)
+            ?: return null
+        val w = dev.w
+        val out = Image16(w, dev.h)
+        val data = out.data
+        val inv = 1.0 / 2.2
+        ParallelRunner.runRanges(dev.h, 16) { y0, y1 ->
+            val rgb = DoubleArray(3)
+            for (y in y0 until y1) {
+                for (x in 0 until w) {
+                    dev.developPixel(x, y, rgb)
+                    val d = (y * w + x) * 3
+                    data[d] = (rgb[0].pow(inv) * 65535.0).roundToInt()
+                        .coerceIn(0, 65535).toShort()
+                    data[d + 1] = (rgb[1].pow(inv) * 65535.0).roundToInt()
+                        .coerceIn(0, 65535).toShort()
+                    data[d + 2] = (rgb[2].pow(inv) * 65535.0).roundToInt()
+                        .coerceIn(0, 65535).toShort()
+                }
+            }
+        }
+        return out
+    }
+
+    private val CROSS_OFFSETS = arrayOf(
+        intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1)
+    )
+    private val DIAG_OFFSETS = arrayOf(
+        intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1)
+    )
+
+    /**
+     * The per-pixel full-resolution developer shared by
+     * [developFullResolution] (8-bit) and [developFullResolution16]
+     * (v0.18). [developPixel] produces one output pixel's linear,
+     * white-balanced, colour-converted RGB, clamped to 0..1 -
+     * everything up to (not including) the gamma encode, which
+     * each caller does at its own bit depth.
+     *
+     * The bilinear demosaic reads its neighbours straight from the
+     * RAW samples (sampleAt), not from neighbouring output pixels,
+     * so any row can be developed independently: bands need no
+     * halo rows and rows can run on several threads (the reader
+     * and every table here are read-only).
+     */
+    private class FullResDeveloper private constructor(
+        private val reader: TiffReader,
+        private val info: DngInfo,
+        val w: Int,
+        val h: Int,
+        private val bits: Int,
+        private val rps: Int,
+        private val pattern: IntArray,
+        private val black: Double,
+        private val range: Double,
+        private val gainMapActive: Boolean,
+        private val gainR: Double,
+        private val gainG: Double,
+        private val gainB: Double,
+        private val conv: DoubleArray?
+    ) {
+        private fun sampleAt(x: Int, y: Int): Double {
             val cx = x.coerceIn(0, w - 1)
             val cy = y.coerceIn(0, h - 1)
             val stripIndex = cy / rps
@@ -1352,28 +1458,20 @@ object DngParser {
             }
         }
 
-        val pattern = if (info.cfaPattern.size >= 4) info.cfaPattern else intArrayOf(0, 1, 1, 2)
-        fun patternAt(x: Int, y: Int): Int {
+        private fun patternAt(x: Int, y: Int): Int {
             val px = ((x % 2) + 2) % 2
             val py = ((y % 2) + 2) % 2
             return pattern[py * 2 + px]
         }
 
-        val black = info.blackLevel.toDouble()
-        var white = info.whiteLevel.toDouble()
-        if (white <= black) white = ((1 shl bits) - 1).toDouble()
-        val range = white - black
-
         // GainMap lens correction (v0.7), same rule as the
         // working-size developer: off / absent / all-identity
         // maps leave every sample untouched.
-        val gainMapActive = useGainMap && info.hasGainMap &&
-            !info.gainMapIsIdentity
-        fun gainAt(x: Int, y: Int): Double {
+        private fun gainAt(x: Int, y: Int): Double {
             return if (gainMapActive) info.gainMapGainAt(x, y) else 1.0
         }
 
-        fun normAt(x: Int, y: Int): Double {
+        private fun normAt(x: Int, y: Int): Double {
             val v = sampleAt(x, y)
             return ((v - black) / range).coerceIn(0.0, 1.0) *
                 gainAt(x, y)
@@ -1384,14 +1482,10 @@ object DngParser {
         // diagonal neighbours when true. Out-of-image neighbours are
         // skipped, mirroring the stride-1 path of
         // developUncompressed.
-        fun avgChannel(x: Int, y: Int, channel: Int, diagonal: Boolean): Double {
+        private fun avgChannel(x: Int, y: Int, channel: Int, diagonal: Boolean): Double {
             var sum = 0.0
             var n = 0
-            val offsets = if (diagonal) {
-                arrayOf(intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1))
-            } else {
-                arrayOf(intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1))
-            }
+            val offsets = if (diagonal) DIAG_OFFSETS else CROSS_OFFSETS
             for (o in offsets) {
                 val nx = x + o[0]
                 val ny = y + o[1]
@@ -1403,94 +1497,114 @@ object DngParser {
             return if (n == 0) normAt(x, y) else sum / n
         }
 
-        val neutral = info.asShotNeutral
-        var gainR = 1.0
-        var gainG = 1.0
-        var gainB = 1.0
-        if (neutral != null && neutral[0] > 0f && neutral[1] > 0f && neutral[2] > 0f) {
-            gainR = (neutral[1] / neutral[0]).toDouble()
-            gainG = 1.0
-            gainB = (neutral[1] / neutral[2]).toDouble()
-        }
-
-        // Colour conversion (v0.5), same combined matrix as the
-        // working-size developer; null keeps the old behaviour.
-        val conv = if (useColorMatrix) colorConversionMatrix(info) else null
-        val rowsPerBand = if (bandRows > 0) bandRows else 512
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val band = IntArray(w * minOf(rowsPerBand, h))
-        var y0 = 0
-        while (y0 < h) {
-            val bandH = minOf(rowsPerBand, h - y0)
-            for (yy in 0 until bandH) {
-                val y = y0 + yy
-                for (x in 0 until w) {
-                    val c = patternAt(x, y)
-                    val v = normAt(x, y)
-                    var r = 0.0
-                    var g = 0.0
-                    var b = 0.0
-                    when (c) {
-                        0 -> {
-                            r = v
-                            g = avgChannel(x, y, 1, false)
-                            b = avgChannel(x, y, 2, true)
-                        }
-                        2 -> {
-                            b = v
-                            g = avgChannel(x, y, 1, false)
-                            r = avgChannel(x, y, 0, true)
-                        }
-                        else -> {
-                            g = v
-                            r = avgChannel(x, y, 0, false)
-                            b = avgChannel(x, y, 2, false)
-                            if (r == v && b == v) {
-                                r = avgChannel(x, y, 0, true)
-                                b = avgChannel(x, y, 2, true)
-                            }
-                        }
+        /** Linear RGB (0..1) of output pixel (x, y) into [out]. */
+        fun developPixel(x: Int, y: Int, out: DoubleArray) {
+            val c = patternAt(x, y)
+            val v = normAt(x, y)
+            var r = 0.0
+            var g = 0.0
+            var b = 0.0
+            when (c) {
+                0 -> {
+                    r = v
+                    g = avgChannel(x, y, 1, false)
+                    b = avgChannel(x, y, 2, true)
+                }
+                2 -> {
+                    b = v
+                    g = avgChannel(x, y, 1, false)
+                    r = avgChannel(x, y, 0, true)
+                }
+                else -> {
+                    g = v
+                    r = avgChannel(x, y, 0, false)
+                    b = avgChannel(x, y, 2, false)
+                    if (r == v && b == v) {
+                        r = avgChannel(x, y, 0, true)
+                        b = avgChannel(x, y, 2, true)
                     }
-                    r *= gainR
-                    g *= gainG
-                    b *= gainB
-                    // Highlight desaturation (v0.8.1), identical
-                    // to the block in developUncompressed: pixels
-                    // whose white-balanced maximum exceeds 1.0
-                    // are blended toward their channel average by
-                    // the overflowing fraction, so unevenly
-                    // clipped sensor channels cannot tint
-                    // highlights magenta through the conversion
-                    // matrix and the hard clip below. Pixels at
-                    // or below 1.0 stay bit-exact.
-                    val maxCh = maxOf(r, g, b)
-                    if (maxCh > 1.0) {
-                        val blend = (maxCh - 1.0) / maxCh
-                        val avg = (r + g + b) / 3.0
-                        r += (avg - r) * blend
-                        g += (avg - g) * blend
-                        b += (avg - b) * blend
-                    }
-                    if (conv != null) {
-                        val nr = conv[0] * r + conv[1] * g + conv[2] * b
-                        val ng = conv[3] * r + conv[4] * g + conv[5] * b
-                        val nb = conv[6] * r + conv[7] * g + conv[8] * b
-                        r = nr
-                        g = ng
-                        b = nb
-                    }
-                    r = r.coerceIn(0.0, 1.0)
-                    g = g.coerceIn(0.0, 1.0)
-                    b = b.coerceIn(0.0, 1.0)
-                    val ri = (r.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
-                    val gi = (g.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
-                    val bi = (b.pow(1.0 / 2.2) * 255.0).toInt().coerceIn(0, 255)
-                    band[yy * w + x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
                 }
             }
-            bmp.setPixels(band, 0, w, 0, y0, w, bandH)
-            y0 += bandH
+            r *= gainR
+            g *= gainG
+            b *= gainB
+            // Highlight desaturation (v0.8.1), identical
+            // to the block in developUncompressed: pixels
+            // whose white-balanced maximum exceeds 1.0
+            // are blended toward their channel average by
+            // the overflowing fraction, so unevenly
+            // clipped sensor channels cannot tint
+            // highlights magenta through the conversion
+            // matrix and the hard clip below. Pixels at
+            // or below 1.0 stay bit-exact.
+            val maxCh = maxOf(r, g, b)
+            if (maxCh > 1.0) {
+                val blend = (maxCh - 1.0) / maxCh
+                val avg = (r + g + b) / 3.0
+                r += (avg - r) * blend
+                g += (avg - g) * blend
+                b += (avg - b) * blend
+            }
+            if (conv != null) {
+                val nr = conv[0] * r + conv[1] * g + conv[2] * b
+                val ng = conv[3] * r + conv[4] * g + conv[5] * b
+                val nb = conv[6] * r + conv[7] * g + conv[8] * b
+                r = nr
+                g = ng
+                b = nb
+            }
+            out[0] = r.coerceIn(0.0, 1.0)
+            out[1] = g.coerceIn(0.0, 1.0)
+            out[2] = b.coerceIn(0.0, 1.0)
         }
-        return bmp
+
+        companion object {
+            /** Null for anything outside the supported scope. */
+            fun create(
+                bytes: ByteArray,
+                info: DngInfo,
+                useColorMatrix: Boolean,
+                useGainMap: Boolean
+            ): FullResDeveloper? {
+                if (!info.isUncompressedRaw) return null
+                val bits = info.bitsPerSample
+                if (bits != 8 && bits != 10 && bits != 12 && bits != 14 && bits != 16) {
+                    return null
+                }
+                val w = info.width
+                val h = info.height
+                if (w < 2 || h < 2) return null
+                val little = bytes[0] == 'I'.code.toByte()
+                val reader = TiffReader(bytes, little)
+                val rps = if (info.rowsPerStrip > 0) info.rowsPerStrip else h
+                val pattern = if (info.cfaPattern.size >= 4) {
+                    info.cfaPattern
+                } else {
+                    intArrayOf(0, 1, 1, 2)
+                }
+                val black = info.blackLevel.toDouble()
+                var white = info.whiteLevel.toDouble()
+                if (white <= black) white = ((1 shl bits) - 1).toDouble()
+                val range = white - black
+                val gainMapActive = useGainMap && info.hasGainMap &&
+                    !info.gainMapIsIdentity
+                val neutral = info.asShotNeutral
+                var gainR = 1.0
+                var gainG = 1.0
+                var gainB = 1.0
+                if (neutral != null && neutral[0] > 0f && neutral[1] > 0f && neutral[2] > 0f) {
+                    gainR = (neutral[1] / neutral[0]).toDouble()
+                    gainG = 1.0
+                    gainB = (neutral[1] / neutral[2]).toDouble()
+                }
+                // Colour conversion (v0.5), same combined matrix as the
+                // working-size developer; null keeps the old behaviour.
+                val conv = if (useColorMatrix) colorConversionMatrix(info) else null
+                return FullResDeveloper(
+                    reader, info, w, h, bits, rps, pattern, black, range,
+                    gainMapActive, gainR, gainG, gainB, conv
+                )
+            }
+        }
     }
 }

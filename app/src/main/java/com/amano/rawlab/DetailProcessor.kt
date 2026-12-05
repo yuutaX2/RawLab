@@ -139,6 +139,139 @@ object DetailProcessor {
             g[i] = ((px shr 8) and 0xFF).toFloat()
             b[i] = (px and 0xFF).toFloat()
         }
+        processChannels(
+            r, g, b, w, sh, p,
+            radiusColor, radiusLuma, radiusSharp, radiusClarity
+        )
+
+        // Pack the requested rows; alpha comes from the source.
+        val rows = writeBottom - writeTop
+        val outPacked = IntArray(w * rows)
+        for (yy in 0 until rows) {
+            val srcRow = (writeTop - stripTop + yy) * w
+            val dstRow = yy * w
+            for (x in 0 until w) {
+                val i = srcRow + x
+                val a = (packed[i] shr 24) and 0xFF
+                outPacked[dstRow + x] = (a shl 24) or
+                    (r[i].roundToInt().coerceIn(0, 255) shl 16) or
+                    (g[i].roundToInt().coerceIn(0, 255) shl 8) or
+                    b[i].roundToInt().coerceIn(0, 255)
+            }
+        }
+        out.setPixels(outPacked, 0, w, 0, writeTop, w, rows)
+    }
+
+    /**
+     * 16-bit counterpart of [apply] for the high-bit-depth export
+     * (v0.18). The strip is loaded on the same 0..255 float scale
+     * the 8-bit path uses (value / 257), so every threshold and
+     * constant of the four stages means exactly the same thing;
+     * floats carry far more than 16 bits of precision at that
+     * scale, and the result is stored back as value * 257. Same
+     * radii (they scale with the size), same bands and halo.
+     * Returns a new image; [src] is left untouched.
+     */
+    fun apply16(
+        src: Image16,
+        p: EditParams,
+        active: (() -> Boolean)? = null
+    ): Image16 {
+        if (p.hasNoDetailEdits()) return src
+        val w = src.width
+        val h = src.height
+        if (w < 3 || h < 3) return src
+        val radii = radiiFor(p, w, h)
+        val halo = radii.sum()
+        val out = Image16(w, h)
+        val sd = src.data
+        val od = out.data
+        val bandRows = 192
+        var y0 = 0
+        while (y0 < h) {
+            if (active != null && !active()) {
+                throw CancellationException("edit superseded")
+            }
+            val y1 = minOf(y0 + bandRows, h)
+            val stripTop = maxOf(0, y0 - halo)
+            val stripBottom = minOf(h, y1 + halo)
+            val sh = stripBottom - stripTop
+            val n = w * sh
+            val r = FloatArray(n)
+            val g = FloatArray(n)
+            val b = FloatArray(n)
+            val base = stripTop * w * 3
+            for (i in 0 until n) {
+                val s = base + i * 3
+                r[i] = (sd[s].toInt() and 0xFFFF) / 257f
+                g[i] = (sd[s + 1].toInt() and 0xFFFF) / 257f
+                b[i] = (sd[s + 2].toInt() and 0xFFFF) / 257f
+            }
+            processChannels(r, g, b, w, sh, p, radii[0], radii[1], radii[2], radii[3])
+            for (y in y0 until y1) {
+                val srcRow = (y - stripTop) * w
+                for (x in 0 until w) {
+                    val i = srcRow + x
+                    val d = (y * w + x) * 3
+                    od[d] = (r[i] * 257f).roundToInt().coerceIn(0, 65535).toShort()
+                    od[d + 1] = (g[i] * 257f).roundToInt().coerceIn(0, 65535).toShort()
+                    od[d + 2] = (b[i] * 257f).roundToInt().coerceIn(0, 65535).toShort()
+                }
+            }
+            y0 = y1
+        }
+        return out
+    }
+
+    /**
+     * The four stage radii (colour NR, luma NR, sharpening,
+     * clarity) for [p] at a [w] x [h] image, 0 for an inactive
+     * stage - the same rules [apply] uses.
+     */
+    private fun radiiFor(p: EditParams, w: Int, h: Int): IntArray {
+        val scale = maxOf(w, h) / 2048.0
+        val radiusColor = if (p.detailNoiseColor > 0f) {
+            ((2.0 + 4.0 * p.detailNoiseColor / 100.0) * scale)
+                .roundToInt().coerceIn(1, 12)
+        } else {
+            0
+        }
+        val radiusLuma = if (p.detailNoiseLuma > 0f) {
+            (2.0 * scale).roundToInt().coerceIn(1, 8)
+        } else {
+            0
+        }
+        val radiusSharp = if (p.detailSharpen > 0f) {
+            (1.0 * scale).roundToInt().coerceIn(1, 4)
+        } else {
+            0
+        }
+        val radiusClarity = if (p.clarity != 0f) {
+            (5.0 * scale).roundToInt().coerceIn(2, 12)
+        } else {
+            0
+        }
+        return intArrayOf(radiusColor, radiusLuma, radiusSharp, radiusClarity)
+    }
+
+    /**
+     * The four detail stages on one strip, in place on [r] / [g] /
+     * [b] (0..255 float scale, [w] x [sh] values each). Shared by
+     * the 8-bit and the 16-bit paths (v0.18).
+     */
+    private fun processChannels(
+        r: FloatArray,
+        g: FloatArray,
+        b: FloatArray,
+        w: Int,
+        sh: Int,
+        p: EditParams,
+        radiusColor: Int,
+        radiusLuma: Int,
+        radiusSharp: Int,
+        radiusClarity: Int
+    ) {
+        val n = w * sh
         val tmp = FloatArray(n)
         val blur = FloatArray(n)
 
@@ -260,23 +393,6 @@ object DetailProcessor {
             sharpenChannel(g)
             sharpenChannel(b)
         }
-
-        // Pack the requested rows; alpha comes from the source.
-        val rows = writeBottom - writeTop
-        val outPacked = IntArray(w * rows)
-        for (yy in 0 until rows) {
-            val srcRow = (writeTop - stripTop + yy) * w
-            val dstRow = yy * w
-            for (x in 0 until w) {
-                val i = srcRow + x
-                val a = (packed[i] shr 24) and 0xFF
-                outPacked[dstRow + x] = (a shl 24) or
-                    (r[i].roundToInt().coerceIn(0, 255) shl 16) or
-                    (g[i].roundToInt().coerceIn(0, 255) shl 8) or
-                    b[i].roundToInt().coerceIn(0, 255)
-            }
-        }
-        out.setPixels(outPacked, 0, w, 0, writeTop, w, rows)
     }
 
     /**

@@ -541,20 +541,13 @@ object LocalAdjustProcessor {
             return encodeLut[idx]
         }
 
-        val tempT = v.temperature / 100.0
-        val tempR = 1.6.pow(tempT)
-        val tempB = 0.55.pow(tempT)
-        val exposureMul = 2.0.pow(v.exposure.toDouble())
-        val shadowAmt = v.shadows / 100.0 * 0.35
-        val highlightAmt = v.highlights / 100.0 * 0.35
-        val contrastFactor = 1.0 + v.contrast / 100.0 * 0.7
-        val contrastPivot = 0.18
-        val satAmount = 1.0 + v.saturation / 100.0
+        val math = LocalMath(v)
 
         // Per-pixel body factored into a range for the
         // shared parallel runner (v0.16); pixels are
         // independent (the mask is read-only).
         val processRange = { from: Int, until: Int ->
+            val rgb = DoubleArray(3)
             for (i in from until until) {
                 // Cooperative cancellation (v0.15).
                 if (active != null && (i and 0xFFFF) == 0 && !active()) {
@@ -568,48 +561,14 @@ object LocalAdjustProcessor {
                 val baseG = (px shr 8) and 0xFF
                 val baseB = px and 0xFF
 
-                var r = linearLut[baseR].toDouble()
-                var g = linearLut[baseG].toDouble()
-                var b = linearLut[baseB].toDouble()
+                rgb[0] = linearLut[baseR].toDouble()
+                rgb[1] = linearLut[baseG].toDouble()
+                rgb[2] = linearLut[baseB].toDouble()
+                math.adjust(rgb)
 
-                // White balance (temperature only; a local
-                // adjustment has no tint slider).
-                r *= tempR
-                b *= tempB
-
-                // Exposure.
-                r *= exposureMul
-                g *= exposureMul
-                b *= exposureMul
-
-                // Shadows / highlights, weighted by luminance -
-                // the same formula as ImageProcessor.
-                val lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                val lumC = lum0.coerceIn(0.0, 1.0)
-                val shadowW = 1.0 - lumC
-                val shadowW2 = shadowW * shadowW
-                val highlightW2 = lumC * lumC
-                r += shadowAmt * shadowW2 * (1.0 - r.coerceIn(0.0, 1.0)) * 0.6 +
-                    highlightAmt * highlightW2 * r.coerceIn(0.0, 1.0) * 0.6
-                g += shadowAmt * shadowW2 * (1.0 - g.coerceIn(0.0, 1.0)) * 0.6 +
-                    highlightAmt * highlightW2 * g.coerceIn(0.0, 1.0) * 0.6
-                b += shadowAmt * shadowW2 * (1.0 - b.coerceIn(0.0, 1.0)) * 0.6 +
-                    highlightAmt * highlightW2 * b.coerceIn(0.0, 1.0) * 0.6
-
-                // Contrast around linear middle gray.
-                r = (r - contrastPivot) * contrastFactor + contrastPivot
-                g = (g - contrastPivot) * contrastFactor + contrastPivot
-                b = (b - contrastPivot) * contrastFactor + contrastPivot
-
-                // Saturation.
-                val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                r = lum + (r - lum) * satAmount
-                g = lum + (g - lum) * satAmount
-                b = lum + (b - lum) * satAmount
-
-                val adjR = encode(r)
-                val adjG = encode(g)
-                val adjB = encode(b)
+                val adjR = encode(rgb[0])
+                val adjG = encode(rgb[1])
+                val adjB = encode(rgb[2])
                 val md = m.toDouble()
                 val outR = (baseR + md * (adjR - baseR)).roundToInt()
                     .coerceIn(0, 255)
@@ -624,5 +583,133 @@ object LocalAdjustProcessor {
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
+    }
+
+    /**
+     * 16-bit counterpart of [apply] for the high-bit-depth export
+     * (v0.18): the same masks (rebuilt at this size from the
+     * normalized geometry) and the same LocalMath formulas, with
+     * exact linearization, a direct gamma encode and the blend
+     * done on 16-bit values. Works IN PLACE on [src] and returns
+     * it.
+     */
+    fun apply16(
+        src: Image16,
+        adjustments: List<LocalAdjustment>,
+        active: (() -> Boolean)? = null
+    ): Image16 {
+        for (adj in adjustments) {
+            if (!adj.isEffective()) continue
+            applyOne16(src, adj, active)
+        }
+        return src
+    }
+
+    private fun applyOne16(
+        img: Image16,
+        adj: LocalAdjustment,
+        active: (() -> Boolean)?
+    ) {
+        val w = img.width
+        val h = img.height
+        val mask = buildMask(adj, w, h)
+        val data = img.data
+        val linear16 = ImageProcessor.linear16Lut()
+        val inv = 1.0 / 2.2
+        val math = LocalMath(adj.values)
+        ParallelRunner.runRanges(w * h) { from, until ->
+            val rgb = DoubleArray(3)
+            for (i in from until until) {
+                if (active != null && (i and 0xFFFF) == 0 && !active()) {
+                    throw CancellationException("edit superseded")
+                }
+                val m = mask[i]
+                if (m <= 0f) continue
+                val d = i * 3
+                val baseR = data[d].toInt() and 0xFFFF
+                val baseG = data[d + 1].toInt() and 0xFFFF
+                val baseB = data[d + 2].toInt() and 0xFFFF
+                rgb[0] = linear16[baseR]
+                rgb[1] = linear16[baseG]
+                rgb[2] = linear16[baseB]
+                math.adjust(rgb)
+                val adjR = rgb[0].coerceIn(0.0, 1.0).pow(inv) * 65535.0
+                val adjG = rgb[1].coerceIn(0.0, 1.0).pow(inv) * 65535.0
+                val adjB = rgb[2].coerceIn(0.0, 1.0).pow(inv) * 65535.0
+                val md = m.toDouble()
+                data[d] = (baseR + md * (adjR - baseR)).roundToInt()
+                    .coerceIn(0, 65535).toShort()
+                data[d + 1] = (baseG + md * (adjG - baseG)).roundToInt()
+                    .coerceIn(0, 65535).toShort()
+                data[d + 2] = (baseB + md * (adjB - baseB)).roundToInt()
+                    .coerceIn(0, 65535).toShort()
+            }
+        }
+    }
+
+    /**
+     * The six-value pixel math of a local adjustment, on linear
+     * RGB in place (moved out of applyOne in v0.18 so the 8-bit
+     * and 16-bit paths share it). It mirrors ImageProcessor's
+     * chain restricted to the six values a local adjustment
+     * carries: white balance from temperature, exposure,
+     * shadows / highlights, contrast, saturation.
+     */
+    private class LocalMath(v: LocalAdjustmentValues) {
+        private val tempR: Double
+        private val tempB: Double
+        private val exposureMul = 2.0.pow(v.exposure.toDouble())
+        private val shadowAmt = v.shadows / 100.0 * 0.35
+        private val highlightAmt = v.highlights / 100.0 * 0.35
+        private val contrastFactor = 1.0 + v.contrast / 100.0 * 0.7
+        private val contrastPivot = 0.18
+        private val satAmount = 1.0 + v.saturation / 100.0
+
+        init {
+            val tempT = v.temperature / 100.0
+            tempR = 1.6.pow(tempT)
+            tempB = 0.55.pow(tempT)
+        }
+
+        fun adjust(rgb: DoubleArray) {
+            var r = rgb[0]
+            var g = rgb[1]
+            var b = rgb[2]
+
+            // White balance (temperature only; a local
+            // adjustment has no tint slider).
+            r *= tempR
+            b *= tempB
+
+            // Exposure.
+            r *= exposureMul
+            g *= exposureMul
+            b *= exposureMul
+
+            // Shadows / highlights, weighted by luminance -
+            // the same formula as ImageProcessor.
+            val lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            val lumC = lum0.coerceIn(0.0, 1.0)
+            val shadowW = 1.0 - lumC
+            val shadowW2 = shadowW * shadowW
+            val highlightW2 = lumC * lumC
+            r += shadowAmt * shadowW2 * (1.0 - r.coerceIn(0.0, 1.0)) * 0.6 +
+                highlightAmt * highlightW2 * r.coerceIn(0.0, 1.0) * 0.6
+            g += shadowAmt * shadowW2 * (1.0 - g.coerceIn(0.0, 1.0)) * 0.6 +
+                highlightAmt * highlightW2 * g.coerceIn(0.0, 1.0) * 0.6
+            b += shadowAmt * shadowW2 * (1.0 - b.coerceIn(0.0, 1.0)) * 0.6 +
+                highlightAmt * highlightW2 * b.coerceIn(0.0, 1.0) * 0.6
+
+            // Contrast around linear middle gray.
+            r = (r - contrastPivot) * contrastFactor + contrastPivot
+            g = (g - contrastPivot) * contrastFactor + contrastPivot
+            b = (b - contrastPivot) * contrastFactor + contrastPivot
+
+            // Saturation.
+            val lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            rgb[0] = lum + (r - lum) * satAmount
+            rgb[1] = lum + (g - lum) * satAmount
+            rgb[2] = lum + (b - lum) * satAmount
+        }
     }
 }

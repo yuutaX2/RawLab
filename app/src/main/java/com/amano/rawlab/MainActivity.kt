@@ -159,13 +159,20 @@ private data class ExportSettings(
     // Export file name pattern (v0.9.2): 0 = base + "_RawLab_" +
     // seq (the original naming), 1 = base name only, 2 = capture
     // date/time + base, 3 = "RawLab_" + date/time + seq.
-    val namePattern: Int = 0
+    val namePattern: Int = 0,
+    // PNG bit depth (v0.18): true writes a 16-bit-per-channel PNG
+    // through the 16-bit export pipeline. Only meaningful when
+    // jpeg is false.
+    val pngDepth16: Boolean = false
 )
 
 private fun loadExportSettings(context: Context): ExportSettings {
     val prefs = context.getSharedPreferences(EXPORT_PREFS_NAME, Context.MODE_PRIVATE)
+    // "format" is "jpeg", "png" or (v0.18) "png16".
+    val format = prefs.getString("format", "jpeg")
     return ExportSettings(
-        jpeg = prefs.getString("format", "jpeg") != "png",
+        jpeg = format != "png" && format != "png16",
+        pngDepth16 = format == "png16",
         jpegQuality = prefs.getInt("quality", 95).coerceIn(10, 100),
         maxLongEdge = prefs.getInt("maxEdge", 0),
         sharpen = prefs.getInt("sharpen", 0).coerceIn(0, 3),
@@ -176,7 +183,14 @@ private fun loadExportSettings(context: Context): ExportSettings {
 private fun storeExportSettings(context: Context, settings: ExportSettings) {
     val prefs = context.getSharedPreferences(EXPORT_PREFS_NAME, Context.MODE_PRIVATE)
     prefs.edit()
-        .putString("format", if (settings.jpeg) "jpeg" else "png")
+        .putString(
+            "format",
+            when {
+                settings.jpeg -> "jpeg"
+                settings.pngDepth16 -> "png16"
+                else -> "png"
+            }
+        )
         .putInt("quality", settings.jpegQuality)
         .putInt("maxEdge", settings.maxLongEdge)
         .putInt("sharpen", settings.sharpen)
@@ -1009,6 +1023,94 @@ private fun loadImage(
 
 private class BuiltExport(val bitmap: Bitmap, val fellBack: Boolean)
 
+/** What the export button reports back to the UI. */
+private class ExportOutcome(
+    val ok: Boolean,
+    val width: Int,
+    val height: Int,
+    // The 8-bit build had to fall back to the working size.
+    val fellBack: Boolean,
+    // A 16-bit PNG was requested / actually written (v0.18).
+    val wanted16: Boolean,
+    val got16: Boolean
+)
+
+/**
+ * Decodes a camera-rendered source at its full size with its
+ * orientation applied: the largest embedded preview of a DNG
+ * (when the DNG has one), otherwise the file itself as a regular
+ * image. Null when neither decodes. Shared by the 8-bit and the
+ * 16-bit export builds (v0.18).
+ */
+private fun decodeCameraRenderedFull(loaded: LoadedImage): Bitmap? {
+    val info = loaded.dngInfo
+    if (info != null) {
+        val previewBytes = DngParser.extractLargestPreview(loaded.bytes, info)
+        if (previewBytes != null) {
+            val preview = BitmapFactory.decodeByteArray(
+                previewBytes, 0, previewBytes.size
+            )
+            if (preview != null) {
+                return DngParser.applyOrientation(preview, info.orientation)
+            }
+        }
+    }
+    val decoded = BitmapFactory.decodeByteArray(loaded.bytes, 0, loaded.bytes.size)
+        ?: return null
+    return DngParser.applyOrientation(decoded, loaded.exifOrientation)
+}
+
+/**
+ * Builds the 16-bit export image (v0.18): an uncompressed DNG is
+ * developed straight into 16 bits per channel; any other source
+ * (embedded preview, JPEG / PNG) is decoded at full size and
+ * expanded to 16 bits. Then HighBitExport.process runs the same
+ * stages as buildExportBitmap, all in 16 bits.
+ *
+ * Returns null when the image cannot be built - most importantly
+ * on OutOfMemoryError (6 bytes per pixel on the Java heap) - so
+ * the caller can fall back to the 8-bit export and say so.
+ */
+private fun buildExportImage16(
+    loaded: LoadedImage,
+    params: EditParams,
+    settings: ExportSettings,
+    useColorMatrix: Boolean,
+    useGainMap: Boolean,
+    localAdjustments: List<LocalAdjustment>,
+    useProfile: Boolean
+): Image16? {
+    return try {
+        val info = loaded.dngInfo
+        var developed: Image16? = null
+        if (info != null && info.isUncompressedRaw) {
+            val raw16 = DngParser.developFullResolution16(
+                loaded.bytes, info,
+                useColorMatrix = useColorMatrix,
+                useGainMap = useGainMap
+            )
+            if (raw16 != null) developed = raw16.oriented(info.orientation)
+        }
+        val rawDeveloped = developed != null
+        val source: Image16 = developed ?: run {
+            val bmp = decodeCameraRenderedFull(loaded) ?: return null
+            Image16.fromBitmap(bmp)
+        }
+        HighBitExport.process(
+            source,
+            useProfile && rawDeveloped,
+            params,
+            localAdjustments,
+            settings.maxLongEdge,
+            settings.sharpen
+        )
+    } catch (e: OutOfMemoryError) {
+        null
+    } catch (e: Exception) {
+        null
+    }
+}
+
 /**
  * Expected output pixel count for the current source, edit params
  * and export settings, without building the image. Mirrors the
@@ -1089,22 +1191,8 @@ private fun buildExportBitmap(
                 rawDeveloped = true
             }
         }
-        if (full == null && info != null) {
-            val previewBytes = DngParser.extractLargestPreview(loaded.bytes, info)
-            if (previewBytes != null) {
-                val preview = BitmapFactory.decodeByteArray(
-                    previewBytes, 0, previewBytes.size
-                )
-                if (preview != null) {
-                    full = DngParser.applyOrientation(preview, info.orientation)
-                }
-            }
-        }
         if (full == null) {
-            val decoded = BitmapFactory.decodeByteArray(loaded.bytes, 0, loaded.bytes.size)
-            if (decoded != null) {
-                full = DngParser.applyOrientation(decoded, loaded.exifOrientation)
-            }
+            full = decodeCameraRenderedFull(loaded)
         }
         val baseFull = full
             ?: throw IllegalStateException("full-size source could not be decoded")
@@ -1266,6 +1354,59 @@ private fun exportImage(
     }
     if (settings.jpeg) {
         copyExifToExport(context, uri, loaded.bytes, bitmap.width, bitmap.height)
+    }
+    return true
+}
+
+/**
+ * Writes [img] as a 16-bit PNG to Pictures/RawLab (v0.18), with
+ * the same naming and MediaStore handling as [exportImage]. The
+ * file is written by Png16Writer, as Bitmap.compress cannot write
+ * more than 8 bits per channel. No EXIF is copied (PNG exports
+ * have never carried EXIF in this app).
+ */
+private fun exportPng16(
+    context: Context,
+    img: Image16,
+    settings: ExportSettings,
+    loaded: LoadedImage
+): Boolean {
+    val name = buildExportFileName(
+        settings, loaded, nextExportSeq(context),
+        System.currentTimeMillis()
+    )
+    val values = ContentValues()
+    values.put(MediaStore.Images.Media.DISPLAY_NAME, name)
+    values.put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/RawLab")
+        values.put(MediaStore.Images.Media.IS_PENDING, 1)
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        ?: return false
+    var ok = false
+    try {
+        val out = resolver.openOutputStream(uri)
+        if (out != null) {
+            // Buffered: the writer emits many small writes
+            // (chunk headers, CRCs) around the 1 MB IDAT blocks.
+            java.io.BufferedOutputStream(out, 1 shl 16).use {
+                Png16Writer.write(img, it)
+            }
+            ok = true
+        }
+    } catch (e: Exception) {
+        ok = false
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val done = ContentValues()
+        done.put(MediaStore.Images.Media.IS_PENDING, 0)
+        resolver.update(uri, done, null, null)
+    }
+    if (!ok) {
+        resolver.delete(uri, null, null)
+        return false
     }
     return true
 }
@@ -1760,7 +1901,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.17.1", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.18.0", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -4195,8 +4336,25 @@ private fun RawLabScreen() {
                                 exportSettings = next
                                 storeExportSettings(context, next)
                             }
-                            ExportChip("PNG", !settingsNow.jpeg) {
-                                val next = settingsNow.copy(jpeg = false)
+                            ExportChip(
+                                "PNG",
+                                !settingsNow.jpeg && !settingsNow.pngDepth16
+                            ) {
+                                val next = settingsNow.copy(
+                                    jpeg = false,
+                                    pngDepth16 = false
+                                )
+                                exportSettings = next
+                                storeExportSettings(context, next)
+                            }
+                            ExportChip(
+                                "PNG 16bit",
+                                !settingsNow.jpeg && settingsNow.pngDepth16
+                            ) {
+                                val next = settingsNow.copy(
+                                    jpeg = false,
+                                    pngDepth16 = true
+                                )
                                 exportSettings = next
                                 storeExportSettings(context, next)
                             }
@@ -4221,6 +4379,35 @@ private fun RawLabScreen() {
                             }
                             Text(
                                 text = "推定ファイルサイズ: " + estimatedSizeText,
+                                fontSize = 11.sp,
+                                color = Color(0xFF9AA0A6)
+                            )
+                        } else if (settingsNow.pngDepth16) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            // 16-bit PNG size (v0.18): photographic
+                            // 16-bit data compresses poorly, about
+                            // 3.5 to 5.5 bytes per pixel, so the
+                            // range comes from the pixel count.
+                            val ldSize = loaded
+                            val sizeText = if (ldSize != null) {
+                                val px = estimateOutputPixels(ldSize, params, settingsNow)
+                                String.format(
+                                    Locale.US, "約 %.0f〜%.0f MB（目安）",
+                                    px * 3.5 / 1048576.0, px * 5.5 / 1048576.0
+                                )
+                            } else {
+                                "―"
+                            }
+                            Text(
+                                text = "推定ファイルサイズ: " + sizeText,
+                                fontSize = 11.sp,
+                                color = Color(0xFF9AA0A6)
+                            )
+                            Text(
+                                text = "現像から書き出しまで全工程を16bitで処理します。" +
+                                    "無圧縮DNGで最も効果があり、JPEGや埋め込み" +
+                                    "プレビューが元の場合は元データが8bitのため" +
+                                    "効果は限られます。撮影情報（EXIF）は付きません",
                                 fontSize = 11.sp,
                                 color = Color(0xFF9AA0A6)
                             )
@@ -4361,45 +4548,87 @@ private fun RawLabScreen() {
                                     ld.dngInfo?.isUncompressedRaw == true &&
                                     !ld.previewMode
                                 scope.launch {
+                                    val wants16 = !settingsSnapshot.jpeg &&
+                                        settingsSnapshot.pngDepth16
                                     val result = withContext(Dispatchers.IO) {
                                         try {
-                                            val built = buildExportBitmap(
-                                                ld, paramsSnapshot,
-                                                settingsSnapshot, workingSnapshot,
-                                                colorMatrixSnapshot,
-                                                gainMapSnapshot,
-                                                localSnapshot,
-                                                profileSnapshot
-                                            )
-                                            val ok = exportImage(
-                                                context, built.bitmap,
-                                                settingsSnapshot, ld
-                                            )
-                                            Triple(
-                                                ok,
-                                                Pair(built.bitmap.width, built.bitmap.height),
-                                                built.fellBack
-                                            )
+                                            // 16-bit PNG (v0.18) first;
+                                            // when it cannot be built
+                                            // (memory), fall through to
+                                            // the 8-bit PNG below.
+                                            val img16 = if (wants16) {
+                                                buildExportImage16(
+                                                    ld, paramsSnapshot,
+                                                    settingsSnapshot,
+                                                    colorMatrixSnapshot,
+                                                    gainMapSnapshot,
+                                                    localSnapshot,
+                                                    profileSnapshot
+                                                )
+                                            } else {
+                                                null
+                                            }
+                                            if (img16 != null) {
+                                                val ok16 = exportPng16(
+                                                    context, img16,
+                                                    settingsSnapshot, ld
+                                                )
+                                                ExportOutcome(
+                                                    ok16, img16.width,
+                                                    img16.height, false,
+                                                    wanted16 = true,
+                                                    got16 = true
+                                                )
+                                            } else {
+                                                val built = buildExportBitmap(
+                                                    ld, paramsSnapshot,
+                                                    settingsSnapshot, workingSnapshot,
+                                                    colorMatrixSnapshot,
+                                                    gainMapSnapshot,
+                                                    localSnapshot,
+                                                    profileSnapshot
+                                                )
+                                                val ok = exportImage(
+                                                    context, built.bitmap,
+                                                    settingsSnapshot, ld
+                                                )
+                                                ExportOutcome(
+                                                    ok, built.bitmap.width,
+                                                    built.bitmap.height,
+                                                    built.fellBack,
+                                                    wanted16 = wants16,
+                                                    got16 = false
+                                                )
+                                            }
                                         } catch (e: Exception) {
-                                            Triple(false, Pair(0, 0), false)
+                                            ExportOutcome(
+                                                false, 0, 0, false,
+                                                wanted16 = wants16,
+                                                got16 = false
+                                            )
                                         }
                                     }
                                     exporting = false
+                                    val sizeText = "（" + result.width + " x " +
+                                        result.height + "）"
                                     status = when {
-                                        !result.first -> "保存に失敗しました"
-                                        result.third ->
+                                        !result.ok -> "保存に失敗しました"
+                                        result.wanted16 && !result.got16 ->
+                                            "16bit処理に必要なメモリが足りなかったため、" +
+                                                (if (result.fellBack) "縮小した" else "") +
+                                                "8bit PNGで書き出しました" + sizeText
+                                        result.got16 ->
+                                            "16bit PNGで Pictures/RawLab に保存しました" +
+                                                sizeText
+                                        result.fellBack ->
                                             "フル解像度で処理できなかったため、" +
-                                                "縮小して書き出しました（" +
-                                                result.second.first + " x " +
-                                                result.second.second + "）"
+                                                "縮小して書き出しました" + sizeText
                                         else ->
-                                            "Pictures/RawLab に保存しました（" +
-                                                result.second.first + " x " +
-                                                result.second.second + "）"
+                                            "Pictures/RawLab に保存しました" + sizeText
                                     }
                                     Toast.makeText(
                                         context,
-                                        if (result.first) {
+                                        if (result.ok) {
                                             "Pictures/RawLab に保存しました"
                                         } else {
                                             "保存に失敗しました"

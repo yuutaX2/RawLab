@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import kotlinx.coroutines.CancellationException
 import kotlin.math.abs
 import kotlin.math.floor
+import kotlin.math.roundToInt
 
 /**
  * Lens geometry corrections (v0.17): lateral chromatic
@@ -117,6 +118,80 @@ object LensCorrector {
         val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         result.setPixels(out, 0, w, 0, 0, w, h)
         return result
+    }
+
+    /**
+     * 16-bit counterpart of [apply] (v0.18): the same warp
+     * (distortion + red / blue CA) with bilinear sampling on
+     * 16-bit values, rounded instead of truncated. Returns a new
+     * image; [src] is left untouched.
+     */
+    fun apply16(
+        src: Image16,
+        p: EditParams,
+        active: (() -> Boolean)? = null
+    ): Image16 {
+        val w = src.width
+        val h = src.height
+        if (w < 2 || h < 2 || p.hasNoLensEdits()) return src
+        val sd = src.data
+        val out = Image16(w, h)
+        val od = out.data
+        val cx = (w - 1) / 2.0
+        val cy = (h - 1) / 2.0
+        val hw = w / 2.0
+        val hh = h / 2.0
+        val k1 = p.distortion.toDouble() * 0.0015
+        val k2 = k1 * 0.35
+        val cR = p.caRed.toDouble() * CA_PER_SLIDER
+        val cB = p.caBlue.toDouble() * CA_PER_SLIDER
+        ParallelRunner.runRanges(h, 32) { y0, y1 ->
+            for (y in y0 until y1) {
+                if (active != null && (y and 31) == 0 && !active()) {
+                    throw CancellationException("edit superseded")
+                }
+                val dy = y - cy
+                val yn = dy / hh
+                for (x in 0 until w) {
+                    val dx = x - cx
+                    val xn = dx / hw
+                    val r2 = xn * xn + yn * yn
+                    val f = 1.0 - (k1 * r2 + k2 * r2 * r2)
+                    val bx = cx + dx * f
+                    val by = cy + dy * f
+                    val d = (y * w + x) * 3
+                    val sR = if (cR != 0.0) 1.0 + cR * r2 else 1.0
+                    val sB = if (cB != 0.0) 1.0 + cB * r2 else 1.0
+                    od[d] = sample16(
+                        sd, w, h, cx + (bx - cx) * sR, cy + (by - cy) * sR, 0
+                    )
+                    od[d + 1] = sample16(sd, w, h, bx, by, 1)
+                    od[d + 2] = sample16(
+                        sd, w, h, cx + (bx - cx) * sB, cy + (by - cy) * sB, 2
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    /** Bilinear sample of 16-bit channel [c] (0 R, 1 G, 2 B). */
+    private fun sample16(
+        data: ShortArray, w: Int, h: Int,
+        sx: Double, sy: Double, c: Int
+    ): Short {
+        val x0 = floor(sx).toInt().coerceIn(0, w - 2)
+        val y0 = floor(sy).toInt().coerceIn(0, h - 2)
+        val fx = (sx - x0).coerceIn(0.0, 1.0)
+        val fy = (sy - y0).coerceIn(0.0, 1.0)
+        val i00 = (y0 * w + x0) * 3 + c
+        val v00 = data[i00].toInt() and 0xFFFF
+        val v10 = data[i00 + 3].toInt() and 0xFFFF
+        val v01 = data[i00 + w * 3].toInt() and 0xFFFF
+        val v11 = data[i00 + w * 3 + 3].toInt() and 0xFFFF
+        val top = v00 + (v10 - v00) * fx
+        val bottom = v01 + (v11 - v01) * fx
+        return (top + (bottom - top) * fy).roundToInt().coerceIn(0, 65535).toShort()
     }
 
     /** Bilinear sample of all four channels at (sx, sy). */
