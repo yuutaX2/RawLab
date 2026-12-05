@@ -483,6 +483,39 @@ private fun storeParams(context: Context, uriString: String, params: EditParams)
 }
 
 /**
+ * Edit-settings clipboard (v0.11): one copied EditParams kept
+ * in the app preferences, so it survives switching photos and
+ * restarting the app. The source file name is kept alongside
+ * so the paste status can say where the settings came from.
+ * Crop / rotation are stored too but are NOT pasted (the
+ * paste handler keeps the target photo's own geometry), and
+ * local adjustments and the develop settings (colour matrix,
+ * GainMap) are not part of the clipboard at all.
+ */
+private fun storeCopiedParams(
+    context: Context,
+    params: EditParams,
+    sourceName: String
+) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit()
+        .putString("clipboard_params", params.toJson())
+        .putString("clipboard_source", sourceName)
+        .apply()
+}
+
+private fun loadCopiedParams(context: Context): EditParams? {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val text = prefs.getString("clipboard_params", null) ?: return null
+    return EditParams.fromJson(text)
+}
+
+private fun loadCopiedSourceName(context: Context): String {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getString("clipboard_source", "") ?: ""
+}
+
+/**
  * Per-photo colour matrix preference (v0.5), stored next to the
  * edit params but NOT inside EditParams: it is a development
  * setting, not a pixel edit, and flipping it re-develops the
@@ -1606,7 +1639,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.10", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.11", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -3667,6 +3700,88 @@ private fun RawLabScreen() {
                         center = Offset(size.width * knobX[row], y)
                     )
                 }
+            }
+            CategoryBarItem(
+                label = "コピー",
+                selected = false,
+                onClick = {
+                    val ld = loaded
+                    if (ld != null) {
+                        storeCopiedParams(context, params, ld.fileName)
+                        status = "編集設定をコピーしました" +
+                            "（切り抜き・回転・部分補正は除きます）"
+                    } else {
+                        status = "写真を開いてからコピーできます"
+                    }
+                }
+            ) { tint ->
+                // Copy glyph: two overlapping rectangles.
+                val stroke = Stroke(width = 1.8.dp.toPx())
+                drawRect(
+                    color = tint,
+                    topLeft = Offset(size.width * 0.30f, size.height * 0.14f),
+                    size = androidx.compose.ui.geometry.Size(
+                        size.width * 0.52f, size.height * 0.60f
+                    ),
+                    style = stroke
+                )
+                drawRect(
+                    color = tint,
+                    topLeft = Offset(size.width * 0.16f, size.height * 0.28f),
+                    size = androidx.compose.ui.geometry.Size(
+                        size.width * 0.52f, size.height * 0.60f
+                    ),
+                    style = stroke
+                )
+            }
+            CategoryBarItem(
+                label = "貼付",
+                selected = false,
+                onClick = {
+                    val copied = loadCopiedParams(context)
+                    if (loaded == null) {
+                        status = "写真を開いてから貼り付けできます"
+                    } else if (copied == null) {
+                        status = "先に写真の編集設定をコピーしてください"
+                    } else {
+                        // The target photo keeps its own crop and
+                        // rotation; everything else is replaced.
+                        applyCommitted(
+                            copied.copy(
+                                cropLeft = params.cropLeft,
+                                cropTop = params.cropTop,
+                                cropRight = params.cropRight,
+                                cropBottom = params.cropBottom,
+                                rotation = params.rotation
+                            )
+                        )
+                        val srcName = loadCopiedSourceName(context)
+                        status = if (srcName.isNotEmpty()) {
+                            "編集設定を貼り付けました（" + srcName + "）"
+                        } else {
+                            "編集設定を貼り付けました"
+                        }
+                    }
+                }
+            ) { tint ->
+                // Paste glyph: a clipboard with a clip on top.
+                val stroke = Stroke(width = 1.8.dp.toPx())
+                drawRect(
+                    color = tint,
+                    topLeft = Offset(size.width * 0.24f, size.height * 0.18f),
+                    size = androidx.compose.ui.geometry.Size(
+                        size.width * 0.52f, size.height * 0.68f
+                    ),
+                    style = stroke
+                )
+                drawRect(
+                    color = tint,
+                    topLeft = Offset(size.width * 0.38f, size.height * 0.10f),
+                    size = androidx.compose.ui.geometry.Size(
+                        size.width * 0.24f, size.height * 0.16f
+                    ),
+                    style = stroke
+                )
             }
         }
         }
