@@ -27,7 +27,7 @@ for f in "$SRC"/*.kt; do
 done
 echo "== compiling app sources (all but MainActivity.kt / Presets.kt)"
 kotlinc -nowarn -cp "$B/stubs" -d "$B/app.jar" $FILES "$HERE/stubs/kotlinx/coroutines/Stubs.kt"
-kotlinc -nowarn -cp "$B/stubs:$B/app.jar" -d "$B/tests.jar" "$HERE/tests/Scene.kt" "$HERE/tests/Check16.kt" "$HERE/tests/Regression8.kt"
+kotlinc -nowarn -cp "$B/stubs:$B/app.jar" -d "$B/tests.jar" "$HERE/tests/Scene.kt" "$HERE/tests/Check16.kt" "$HERE/tests/Regression8.kt" "$HERE/tests/AutoCheck.kt"
 CP="$B/stubs:$B/app.jar:$B/tests.jar:$KC"
 cd "$HERE"
 if [ "$1" = "regression" ]; then
@@ -36,3 +36,5 @@ if [ "$1" = "regression" ]; then
 fi
 echo "== 16-bit checks"
 java -Xmx2g -cp "$CP" com.amano.rawlab.check.Check16Kt
+echo "== auto corrections"
+java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$CP" com.amano.rawlab.check.AutoCheckKt

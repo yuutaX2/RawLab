@@ -1525,6 +1525,69 @@ private fun RawLabScreen() {
         params = next
     }
 
+    // Auto corrections (v0.19): what the last auto tone / auto
+    // white balance decided, shown next to their buttons, and a
+    // busy flag so a second tap cannot start a parallel run.
+    var autoToneNote by remember { mutableStateOf("") }
+    var autoWbNote by remember { mutableStateOf("") }
+    var autoBusy by remember { mutableStateOf(false) }
+
+    /**
+     * Runs auto tone and / or auto white balance (AutoAdjust) on
+     * the unedited working image framed by the current crop, and
+     * applies the result as ONE undo step. White balance runs
+     * first so the tone is judged on the corrected colours; auto
+     * tone alone keeps the current white balance. Only the
+     * sliders the corrections own change (tone: exposure,
+     * contrast, highlights, shadows, whites, blacks, vibrance,
+     * saturation, and dehaze for hazy scenes; WB: temperature and
+     * tint); everything else stays as edited.
+     */
+    fun runAuto(tone: Boolean, wb: Boolean) {
+        val base = profiledBase ?: loaded?.base ?: return
+        if (autoBusy) return
+        val startParams = params
+        autoBusy = true
+        status = "自動補正中..."
+        scope.launch {
+            val result = withContext(Dispatchers.Default) {
+                try {
+                    val sample = AutoAdjust.sampleFor(base, startParams)
+                    val wbRes = if (wb) AutoAdjust.autoWhiteBalance(sample) else null
+                    val temp = wbRes?.temperature ?: startParams.temperature
+                    val tnt = wbRes?.tint ?: startParams.tint
+                    val toneRes = if (tone) AutoAdjust.autoTone(sample, temp, tnt) else null
+                    Pair(wbRes, toneRes)
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            autoBusy = false
+            if (result == null) {
+                status = "自動補正に失敗しました"
+                return@launch
+            }
+            val wbRes = result.first
+            val toneRes = result.second
+            var next = params
+            if (wbRes != null) next = wbRes.applyTo(next)
+            if (toneRes != null) next = toneRes.applyTo(next)
+            applyCommitted(next)
+            // The full decision is shown at the top of the ライト /
+            // カラー panels; the status line stays short so the
+            // photo area does not jump.
+            if (toneRes != null) {
+                autoToneNote = toneRes.scene + "と判断：" + toneRes.actions
+            }
+            if (wbRes != null) autoWbNote = wbRes.note
+            status = if (toneRes != null) {
+                "自動補正を適用：" + toneRes.scene + "と判断"
+            } else {
+                "自動WBを適用：" + (wbRes?.note ?: "")
+            }
+        }
+    }
+
     /**
      * Slider gesture boundaries, wired to EditSlider through
      * LocalEditGesture. beginEdit only remembers the pre-drag
@@ -1609,6 +1672,8 @@ private fun RawLabScreen() {
         undoStack = emptyList()
         redoStack = emptyList()
         gestureSnapshot = null
+        autoToneNote = ""
+        autoWbNote = ""
         cropMode = false
         localAdjustments = emptyList()
         selectedLocalId = null
@@ -1655,6 +1720,8 @@ private fun RawLabScreen() {
         undoStack = emptyList()
         redoStack = emptyList()
         gestureSnapshot = null
+        autoToneNote = ""
+        autoWbNote = ""
         loading = true
         status = "読み込み中..."
         params = loadStoredParams(context, uri.toString())
@@ -1901,7 +1968,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.18.0", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.19.0", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -2935,6 +3002,15 @@ private fun RawLabScreen() {
             ) {
             when (editCategory) {
                 EditCategory.LIGHT -> {
+                    AutoRow(
+                        label = "自動トーン",
+                        note = autoToneNote.ifEmpty {
+                            "明るさ・コントラスト・白黒レベルなどを場面に合わせて自動調整"
+                        },
+                        busy = autoBusy
+                    ) {
+                        runAuto(tone = true, wb = false)
+                    }
                     EditSlider(
                         "露出", params.exposure, -3f, 3f, "%.2f",
                         onReset = { params = params.copy(exposure = 0f) }
@@ -2983,6 +3059,15 @@ private fun RawLabScreen() {
                     }
                 }
                 EditCategory.COLOR -> {
+                    AutoRow(
+                        label = "自動WB",
+                        note = autoWbNote.ifEmpty {
+                            "白・グレーの部分から色温度と色かぶりを自動調整"
+                        },
+                        busy = autoBusy
+                    ) {
+                        runAuto(tone = false, wb = true)
+                    }
                     EditSlider(
                         "色温度", params.temperature, -100f, 100f, "%.0f",
                         dotStart = Color(0xFF5B8DEF), dotEnd = Color(0xFFFFC93C),
@@ -3820,32 +3905,12 @@ private fun RawLabScreen() {
                 label = "自動",
                 selected = false,
                 onClick = {
-                    val base = profiledBase ?: loaded?.base
-                    if (base != null) {
-                        scope.launch {
-                            val auto = withContext(Dispatchers.Default) {
-                                ImageProcessor.autoLightParams(base)
-                            }
-                            applyCommitted(
-                                params.copy(
-                                    exposure = auto.exposure,
-                                    shadows = auto.shadows,
-                                    highlights = auto.highlights,
-                                    contrast = auto.contrast,
-                                    blacks = auto.blacks,
-                                    whites = auto.whites,
-                                    vibrance = auto.vibrance,
-                                    temperature = auto.temperature,
-                                    tint = auto.tint
-                                )
-                            )
-                            editCategory = EditCategory.LIGHT
-                            status = String.format(
-                                "自動補正を適用しました（露出 %.2f / コントラスト %.0f / 色温度 %.0f / 色かぶり %.0f）",
-                                auto.exposure, auto.contrast,
-                                auto.temperature, auto.tint
-                            )
-                        }
+                    // One tap = auto white balance + auto tone
+                    // (v0.19); each also has its own button at the
+                    // top of the ライト / カラー panels.
+                    if (loaded != null) {
+                        runAuto(tone = true, wb = true)
+                        editCategory = EditCategory.LIGHT
                     }
                 }
             ) { tint ->
@@ -5082,6 +5147,45 @@ private fun HslBandChip(
 }
 
 /** Selectable chip used by the export settings dialog. */
+/**
+ * One row at the top of the ライト / カラー panels (v0.19): an
+ * auto-correction button in the neutral chip style, and next to
+ * it what the last run decided (or what the button does, before
+ * it has been used on this photo). Same 44.dp height as a slider
+ * row, so the panel's 4-row viewport stays aligned.
+ */
+@Composable
+private fun AutoRow(label: String, note: String, busy: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            color = Color(0xFF2A2C30),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.clickable(enabled = !busy) { onClick() }
+        ) {
+            Text(
+                text = if (busy) "処理中…" else label,
+                fontSize = 13.sp,
+                maxLines = 1,
+                color = Color(0xFFE8EAED),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(
+            text = note,
+            fontSize = 11.sp,
+            lineHeight = 13.sp,
+            maxLines = 2,
+            color = Color(0xFF9AA0A6)
+        )
+    }
+}
+
 @Composable
 private fun ExportChip(label: String, selected: Boolean, onClick: () -> Unit) {
     Surface(
