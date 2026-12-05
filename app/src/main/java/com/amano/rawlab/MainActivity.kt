@@ -67,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -1707,7 +1708,7 @@ private fun RawLabScreen() {
         ) {
             Text(text = "RawLab", fontSize = 20.sp, color = Color(0xFFE8EAED))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(text = "v0.13", fontSize = 12.sp, color = Color(0xFF9AA0A6))
+            Text(text = "v0.14", fontSize = 12.sp, color = Color(0xFF9AA0A6))
             Spacer(modifier = Modifier.width(4.dp))
             HistoryButton(
                 redo = false,
@@ -1756,6 +1757,12 @@ private fun RawLabScreen() {
             }
         }
 
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Color(0xFF2A2C30))
+        )
         if (loaded != null) {
             Text(
                 text = loaded?.infoText ?: "",
@@ -2476,6 +2483,30 @@ private fun RawLabScreen() {
                             }
                         }
                     }
+                    // Histogram overlay (v0.14): drawn over the
+                    // photo's bottom-end corner on a translucent
+                    // card instead of taking a strip of layout
+                    // space under the photo.
+                    val histOverlay = histogram
+                    if (histOverlay != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(8.dp)
+                                .background(
+                                    Color(0xB3141517),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            HistogramView(
+                                bins = histOverlay,
+                                modifier = Modifier
+                                    .width(148.dp)
+                                    .height(52.dp)
+                            )
+                        }
+                    }
                 }
                 else -> {
                     if (recents.isEmpty()) {
@@ -2539,17 +2570,6 @@ private fun RawLabScreen() {
                     }
                 }
             }
-        }
-
-        val hist = histogram
-        if (hist != null && displayed != null && !cropMode) {
-            HistogramView(
-                bins = hist,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp)
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
-            )
         }
 
         if (cropMode) {
@@ -4519,8 +4539,10 @@ private fun RecentRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .background(Color(0xFF1E2023), RoundedCornerShape(12.dp))
             .clickable { onOpen() }
-            .padding(vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         val currentThumb = thumb
@@ -4529,13 +4551,18 @@ private fun RecentRow(
                 bitmap = currentThumb.asImageBitmap(),
                 contentDescription = entry.name,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.size(56.dp)
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(8.dp))
             )
         } else {
             Box(
                 modifier = Modifier
                     .size(56.dp)
-                    .background(Color(0xFF2A2C30)),
+                    .background(
+                        Color(0xFF2A2C30),
+                        RoundedCornerShape(8.dp)
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -4851,10 +4878,12 @@ private fun EditSlider(
         Text(
             text = String.format(format, value),
             fontSize = 12.sp,
-            color = Color(0xFF9AA0A6),
-            textAlign = TextAlign.End,
+            color = Color(0xFFE8EAED),
+            textAlign = TextAlign.Center,
             modifier = Modifier
-                .width(48.dp)
+                .width(52.dp)
+                .background(Color(0xFF2A2C30), RoundedCornerShape(6.dp))
+                .padding(vertical = 3.dp)
                 .then(resetTap)
         )
     }
@@ -4896,7 +4925,7 @@ private fun CategoryBarItem(
 
 @Composable
 private fun HistogramView(bins: Array<IntArray>, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier.background(Color(0xFF0B0C0D))) {
+    Canvas(modifier = modifier) {
         var maxCount = 1
         for (ch in bins) {
             for (v in ch) {
